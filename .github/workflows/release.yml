@@ -20,22 +20,22 @@ jobs:
         include:
           - target: x86_64-apple-darwin
             os: macos-latest
-            homebrew_os: darwin
-            homebrew_arch: amd64
+            archive_os: darwin
+            archive_arch: amd64
           - target: aarch64-apple-darwin
             os: macos-latest
-            homebrew_os: darwin
-            homebrew_arch: arm64
+            archive_os: darwin
+            archive_arch: arm64
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             use-cross: true
-            homebrew_os: linux
-            homebrew_arch: amd64
+            archive_os: linux
+            archive_arch: amd64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             use-cross: true
-            homebrew_os: linux
-            homebrew_arch: arm64
+            archive_os: linux
+            archive_arch: arm64
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             use-cross: true
@@ -76,15 +76,15 @@ jobs:
       - name: Prepare release artifacts
         run: |
           cd target/${{ matrix.target }}/release
-          
-          if [ -n "${{ matrix.homebrew_os }}" ]; then
-            ARCHIVE_NAME="jolt-${{ env.VERSION }}-${{ matrix.homebrew_os }}-${{ matrix.homebrew_arch }}"
+
+          if [ -n "${{ matrix.archive_os }}" ]; then
+            ARCHIVE_NAME="jolt-${{ env.VERSION }}-${{ matrix.archive_os }}-${{ matrix.archive_arch }}"
             mkdir -p "${ARCHIVE_NAME}"
             cp jolt "${ARCHIVE_NAME}/"
             tar -czvf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
             shasum -a 256 "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
           fi
-          
+
           BINARY_NAME="jolt-${{ env.VERSION }}-${{ matrix.target }}"
           cp jolt "${BINARY_NAME}"
           shasum -a 256 "${BINARY_NAME}" > "${BINARY_NAME}.sha256"
@@ -99,13 +99,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload Homebrew archive to release
-        if: matrix.homebrew_os != ''
+      - name: Upload archive to release
+        if: matrix.archive_os != ''
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            target/${{ matrix.target }}/release/jolt-${{ env.VERSION }}-${{ matrix.homebrew_os }}-${{ matrix.homebrew_arch }}.tar.gz
-            target/${{ matrix.target }}/release/jolt-${{ env.VERSION }}-${{ matrix.homebrew_os }}-${{ matrix.homebrew_arch }}.tar.gz.sha256
+            target/${{ matrix.target }}/release/jolt-${{ env.VERSION }}-${{ matrix.archive_os }}-${{ matrix.archive_arch }}.tar.gz
+            target/${{ matrix.target }}/release/jolt-${{ env.VERSION }}-${{ matrix.archive_os }}-${{ matrix.archive_arch }}.tar.gz.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -134,80 +134,3 @@ jobs:
           files: checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  homebrew-releaser:
-    name: Update Homebrew formula
-    needs: build
-    runs-on: ubuntu-latest
-    if: ${{ !github.event.release.prerelease }}
-    steps:
-      - name: Release to Homebrew tap
-        uses: Justintime50/homebrew-releaser@v4.0.0
-        with:
-          homebrew_owner: jordond
-          homebrew_tap: homebrew-tap
-          github_token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          commit_owner: github-actions[bot]
-          commit_email: github-actions[bot]@users.noreply.github.com
-          install: 'bin.install "jolt"'
-          test: 'assert_match version.to_s, shell_output("#{bin}/jolt --version")'
-          target_darwin_amd64: true
-          target_darwin_arm64: true
-          target_linux_amd64: true
-          target_linux_arm64: true
-
-  publish-crates:
-    name: Publish to crates.io
-    needs: build
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Update version from tag
-        run: ./.github/versions.sh "${GITHUB_REF#refs/tags/}"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Publish crates
-        uses: katyo/publish-crates@v2
-        with:
-          registry-token: ${{ secrets.CRATE_TOKEN }}
-          args: --allow-dirty
-
-  update-version:
-    name: Update version in main
-    needs: [build, publish-checksums, homebrew-releaser, publish-crates]
-    if: ${{ always() && needs.build.result == 'success' && needs.publish-checksums.result == 'success' && needs.publish-crates.result == 'success' && (needs.homebrew-releaser.result == 'success' || needs.homebrew-releaser.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: main
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Update version
-        run: ./.github/versions.sh "${GITHUB_REF#refs/tags/}"
-
-      - name: Commit and push
-        id: commit
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml
-          if git diff --staged --quiet; then
-            echo "committed=false" >> $GITHUB_OUTPUT
-          else
-            git commit -m "chore: bump version to ${{ github.event.release.tag_name }}"
-            git push
-            echo "committed=true" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Update tag to version commit
-        if: steps.commit.outputs.committed == 'true'
-        run: |
-          TAG="${{ github.event.release.tag_name }}"
-          git tag -f "$TAG"
-          git push origin -f "$TAG"

@@ -267,7 +267,7 @@ pub fn render_about(frame: &mut Frame, _app: &App, theme: &ThemeColors) {
         Line::from(vec![
             Span::styled("GitHub: ", theme.muted_style()),
             Span::styled(
-                "https://github.com/jordond/jolt",
+                "https://github.com/huzibo-yyds/jolt",
                 Style::default()
                     .fg(theme.highlight)
                     .add_modifier(Modifier::UNDERLINED),

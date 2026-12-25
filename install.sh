@@ -2,10 +2,10 @@
 set -e
 
 # Jolt installer script
-# Usage: curl -fsSL https://raw.githubusercontent.com/jordond/jolt/main/install.sh | bash
-# Usage with prerelease: curl -fsSL https://raw.githubusercontent.com/jordond/jolt/main/install.sh | bash -s -- --prerelease
+# Usage: curl -fsSL https://raw.githubusercontent.com/huzibo-yyds/jolt/main/install.sh | bash
+# Usage with prerelease: curl -fsSL https://raw.githubusercontent.com/huzibo-yyds/jolt/main/install.sh | bash -s -- --prerelease
 
-REPO="jordond/jolt"
+REPO="huzibo-yyds/jolt"
 INSTALL_DIR="${HOME}/.local/bin"
 BINARY_NAME="jolt"
 PRERELEASE=false

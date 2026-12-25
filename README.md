@@ -4,11 +4,8 @@
 
 **A terminal-based battery and energy monitor for macOS and Linux.**
 
-[![Release](https://img.shields.io/github/v/release/jordond/jolt?style=flat-square&label=stable)](https://github.com/jordond/jolt/releases/latest)
-[![Pre-release](https://img.shields.io/github/v/release/jordond/jolt?style=flat-square&include_prereleases&label=pre-release)](https://github.com/jordond/jolt/releases)
-
-[![Docs](https://img.shields.io/badge/docs-getjolt.sh-blue?style=flat-square)](https://getjolt.sh/docs)
-[![CI](https://img.shields.io/github/actions/workflow/status/jordond/jolt/ci.yml?style=flat-square&label=ci)](https://github.com/jordond/jolt/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/huzibo-yyds/jolt?style=flat-square&label=stable)](https://github.com/huzibo-yyds/jolt/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/huzibo-yyds/jolt/ci.yml?style=flat-square&label=ci)](https://github.com/huzibo-yyds/jolt/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 [Features](#features) • [Installation](#installation) • [Usage](#usage) • [Contributing](#contributing)
@@ -45,47 +42,38 @@
 
 ## Installation
 
-### Quick Install
+### Quick Install (macOS & Linux)
 
 ```shell
-curl -fsSL https://getjolt.sh/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/huzibo-yyds/jolt/main/install.sh | bash
 ```
 
-### Homebrew
+### Prebuilt Binaries
+
+Download the latest release binary for macOS (Apple Silicon / Intel) or Linux from [GitHub Releases](https://github.com/huzibo-yyds/jolt/releases/latest).
+
+### Cargo (from Git)
 
 ```shell
-brew install jordond/tap/jolt
-```
-
-### Cargo
-
-```shell
-cargo install jolt-tui
+cargo install --git https://github.com/huzibo-yyds/jolt jolt-tui
 ```
 
 ### Nix
 
 Run directly:
 ```shell
-nix run github:jordond/jolt
+nix run github:huzibo-yyds/jolt
 ```
 
 Install to profile:
 ```shell
-nix profile install github:jordond/jolt
-```
-
-Add to `configuration.nix`:
-```nix
-environment.systemPackages = [
-  (builtins.getFlake "github:jordond/jolt").packages.${pkgs.system}.default
-];
+nix profile install github:huzibo-yyds/jolt
 ```
 
 ### From Source
 
 ```shell
-git clone https://github.com/jordond/jolt.git
+git clone https://github.com/huzibo-yyds/jolt.git
 cd jolt
 cargo build --release
 ./target/release/jolt
@@ -171,7 +159,7 @@ You will need to install Rust, see the [install docs](https://rust-lang.org/lear
 ### Build
 
 ```shell
-git clone https://github.com/jordond/jolt.git
+git clone https://github.com/huzibo-yyds/jolt.git
 cd jolt
 
 # Debug build
@@ -195,7 +183,7 @@ MIT — See [LICENSE](LICENSE) for details.
 
 <div align="center">
 
-**[Documentation](https://getjolt.sh)** • **[Report Bug](https://github.com/jordond/jolt/issues)** • **[Request Feature](https://github.com/jordond/jolt/issues)**
+**[Releases](https://github.com/huzibo-yyds/jolt/releases)** • **[Report Bug](https://github.com/huzibo-yyds/jolt/issues)** • **[Upstream](https://github.com/jordond/jolt)**
 
 </div>
 

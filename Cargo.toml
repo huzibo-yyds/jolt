@@ -3,12 +3,12 @@ resolver = "2"
 members = ["cli", "crates/protocol", "crates/theme", "crates/platform"]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["jordond"]
 license = "MIT"
-homepage = "https://getjolt.sh"
-repository = "https://github.com/jordond/jolt"
+homepage = "https://github.com/huzibo-yyds/jolt"
+repository = "https://github.com/huzibo-yyds/jolt"
 keywords = ["tui", "battery", "energy", "monitoring"]
 categories = ["command-line-utilities", "os"]
 
@@ -61,9 +61,9 @@ bytesize = "2.7.0"
 humantime = "2.4.0"
 
 # Internal crates (version required for crates.io publishing)
-jolt-protocol = { path = "crates/protocol", version = "1.2.0" }
-jolt-theme = { path = "crates/theme", version = "1.2.0" }
-jolt-platform = { path = "crates/platform", version = "1.2.0" }
+jolt-protocol = { path = "crates/protocol", version = "1.2.1" }
+jolt-theme = { path = "crates/theme", version = "1.2.1" }
+jolt-platform = { path = "crates/platform", version = "1.2.1" }
 
 # Battery (starship-battery fixes macOS issues: https://github.com/svartalf/rust-battery/issues/102)
 starship-battery = "0.11.1"

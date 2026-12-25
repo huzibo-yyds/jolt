@@ -251,10 +251,21 @@ impl BatteryData {
     }
 
     pub fn energy_wh(&self) -> f32 {
+        if let Some(ref snapshot) = self.cached_snapshot {
+            return snapshot
+                .energy_wh
+                .unwrap_or_else(|| snapshot.max_capacity_wh * (snapshot.charge_percent / 100.0));
+        }
         self.provider.info().energy_wh
     }
 
     pub fn energy_rate_watts(&self) -> f32 {
+        if let Some(ref snapshot) = self.cached_snapshot {
+            return snapshot
+                .charging_watts
+                .or_else(|| snapshot.discharge_watts.map(|w| -w))
+                .unwrap_or(0.0);
+        }
         self.provider.info().energy_rate_watts
     }
 

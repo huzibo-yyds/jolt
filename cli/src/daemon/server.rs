@@ -337,6 +337,7 @@ fn create_snapshot(
         temperature_c: battery.temperature_c(),
         daily_min_soc: battery.daily_min_soc(),
         daily_max_soc: battery.daily_max_soc(),
+        energy_wh: Some(battery.energy_wh()),
     };
 
     let power_snapshot = PowerSnapshot {

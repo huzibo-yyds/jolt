@@ -23,6 +23,14 @@
 
 `jolt` helps laptop users understand what's draining their battery. It provides real-time insights into power consumption, process energy usage, and battery health—all in a clean, themeable TUI.
 
+> **Fork Note (macOS 27 & Apple Silicon M5+ Compatibility):**
+> This fork of [`jordond/jolt`](https://github.com/jordond/jolt) adds compatibility fixes for newer macOS versions (macOS 27+) and Apple Silicon chips (Apple M5+):
+> - **Rootless CPU/GPU/SoC Power on macOS 27+**: Reads `AppleCLPC` aggregate energy counters via `IOReport` (with `PMP` power histogram & SMC DRAM fallbacks, plus frozen `Energy Model` catch-up spike filtering; CLPC report IDs adapted from [`vladkens/macmon`](https://github.com/vladkens/macmon), MIT).
+> - **Battery Capacity & Energy on macOS 27+**: Parses nested `BatteryData` (`AppleRawMaxCapacity`, `AppleRawCurrentCapacity`, `DesignCapacity`, `FullChargeCapacity`, `RemainingCapacity`) when top-level keys are absent, preventing ~1 Wh bogus readings.
+> - **Battery Temperature on macOS 27+**: Falls back to AppleSMC battery temperature sensors (`TB0T`/`TB1T`/`TB2T`) when `AppleSmartBattery` omits top-level `Temperature`.
+> - **Apple M5+ Core Topology**: Reads `hw.perflevel*.name` (`Super`, `Performance`, `Efficiency`) to display accurate labels such as `4S+6E` instead of `4P+6E`.
+> - **Process CPU Time & Daemon Sync Fixes**: Converts `sysinfo::Process::accumulated_cpu_time()` from milliseconds to seconds (fixing 1000x inflated CPU times), syncs `power_mode` and `energy_wh` from daemon snapshots, and signals all processes in a merged group when killing.
+
 ## Features
 
 - **Battery Status** — Charge percentage, time remaining, health, and cycle count

@@ -3,13 +3,16 @@ use std::time::Duration;
 use color_eyre::eyre::Result;
 
 use crate::config::{self, config_path, UserConfig};
-use crate::data::{BatteryData, PowerData};
+use crate::data::{BatteryData, PowerData, SystemInfo};
 
 pub fn run() -> Result<()> {
     println!("jolt debug information");
     println!("{}", "=".repeat(60));
 
     println!("\n--- System Info ---");
+    let sys_info = SystemInfo::new();
+    println!("OS: {} {}", sys_info.os_name, sys_info.os_version);
+    println!("Topology: {}", sys_info.cores_display());
     if let Ok(output) = std::process::Command::new("system_profiler")
         .args(["SPHardwareDataType", "-json"])
         .output()
@@ -49,7 +52,16 @@ pub fn run() -> Result<()> {
         println!("Charger: {}W", charger);
     }
     println!("Health: {:.1}%", battery.health_percent());
-    println!("Capacity: {:.1}Wh", battery.max_capacity_wh());
+    println!(
+        "Energy: {:.1}Wh / {:.1}Wh (Design: {:.1}Wh)",
+        battery.energy_wh(),
+        battery.max_capacity_wh(),
+        battery.design_capacity_wh()
+    );
+    println!("Voltage: {:.2}V", battery.voltage_mv() as f32 / 1000.0);
+    if let Some(temp) = battery.temperature_c() {
+        println!("Temperature: {:.1}°C", temp);
+    }
     if let Some(cycles) = battery.cycle_count() {
         println!("Cycles: {}", cycles);
     }

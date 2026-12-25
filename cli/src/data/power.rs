@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use color_eyre::eyre::Result;
 use jolt_platform::PowerProvider;
 
-use crate::daemon::PowerSnapshot;
+use crate::daemon::{PowerMode as ProtocolPowerMode, PowerSnapshot};
 
 pub use jolt_platform::PowerMode;
 
@@ -29,6 +29,7 @@ struct PowerSample {
 pub struct PowerData {
     provider: PlatformPower,
     samples: VecDeque<PowerSample>,
+    cached_power_mode: Option<PowerMode>,
 }
 
 impl PowerData {
@@ -44,11 +45,16 @@ impl PowerData {
         };
         samples.push_back(sample);
 
-        Ok(Self { provider, samples })
+        Ok(Self {
+            provider,
+            samples,
+            cached_power_mode: None,
+        })
     }
 
     pub fn refresh(&mut self) -> Result<()> {
         self.provider.refresh()?;
+        self.cached_power_mode = None;
         self.record_sample();
         Ok(())
     }
@@ -95,14 +101,22 @@ impl PowerData {
     }
 
     pub fn power_mode(&self) -> PowerMode {
-        self.provider.info().power_mode
+        self.cached_power_mode
+            .unwrap_or_else(|| self.provider.info().power_mode)
     }
 
     pub fn power_mode_label(&self) -> &'static str {
-        self.provider.info().power_mode.label()
+        self.power_mode().label()
     }
 
     pub fn update_from_snapshot(&mut self, snapshot: &PowerSnapshot) {
+        self.cached_power_mode = Some(match snapshot.power_mode {
+            ProtocolPowerMode::LowPower => PowerMode::LowPower,
+            ProtocolPowerMode::Automatic => PowerMode::Automatic,
+            ProtocolPowerMode::HighPerformance => PowerMode::HighPerformance,
+            ProtocolPowerMode::Unknown => PowerMode::Unknown,
+        });
+
         let sample = PowerSample {
             cpu_power: snapshot.cpu_power_watts,
             gpu_power: snapshot.gpu_power_watts,

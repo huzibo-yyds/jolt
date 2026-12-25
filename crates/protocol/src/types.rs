@@ -90,6 +90,8 @@ pub struct BatterySnapshot {
     pub temperature_c: Option<f32>,
     pub daily_min_soc: Option<f32>,
     pub daily_max_soc: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_wh: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -114,6 +116,8 @@ pub struct SystemSnapshot {
     pub os_version: String,
     pub p_cores: u32,
     pub e_cores: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -130,6 +134,11 @@ pub struct SystemStatsSnapshot {
 
 impl SystemSnapshot {
     pub fn cores_display(&self) -> String {
+        if let Some(ref label) = self.cores_label {
+            if !label.is_empty() {
+                return label.clone();
+            }
+        }
         if self.p_cores > 0 && self.e_cores > 0 {
             format!("{}P+{}E", self.p_cores, self.e_cores)
         } else {

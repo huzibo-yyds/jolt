@@ -59,6 +59,7 @@ fn sample_battery_snapshot() -> BatterySnapshot {
         temperature_c: Some(32.5),
         daily_min_soc: Some(25.0),
         daily_max_soc: Some(95.0),
+        energy_wh: None,
     }
 }
 
@@ -118,6 +119,7 @@ fn sample_system_snapshot() -> SystemSnapshot {
         os_version: "14.2.1".to_string(),
         p_cores: 8,
         e_cores: 2,
+        cores_label: None,
     }
 }
 

@@ -1,20 +1,34 @@
-use std::collections::{HashMap, VecDeque};
-use std::ffi::c_void;
-use std::mem::size_of;
+use std::collections::VecDeque;
+use std::ffi::{c_void, CString};
 use std::process::Command;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::Result;
-use core_foundation_sys::base::{kCFAllocatorDefault, kCFAllocatorNull, CFRelease, CFTypeRef};
+use core_foundation::array::CFArray;
+use core_foundation::base::{TCFType, ToVoid};
+use core_foundation::dictionary::{CFDictionary, CFMutableDictionary};
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
+use core_foundation_sys::array::{
+    kCFTypeArrayCallBacks, CFArrayAppendValue, CFArrayCreateMutable, CFArrayGetCount,
+    CFArrayGetValueAtIndex, CFArrayRef, CFMutableArrayRef,
+};
+use core_foundation_sys::base::{
+    kCFAllocatorDefault, kCFAllocatorNull, CFAllocatorRef, CFRelease, CFTypeRef,
+};
 use core_foundation_sys::dictionary::{
     CFDictionaryCreateMutableCopy, CFDictionaryGetCount, CFDictionaryGetValue, CFDictionaryRef,
-    CFMutableDictionaryRef,
+    CFDictionarySetValue, CFMutableDictionaryRef,
 };
 use core_foundation_sys::string::{
     kCFStringEncodingUTF8, CFStringCreateWithBytesNoCopy, CFStringGetCString, CFStringRef,
 };
 
+use crate::battery::BatteryProvider;
+use crate::macos::battery::MacOSBattery;
+use crate::macos::clpc;
+use crate::macos::smc::{is_ram_power_key, Smc};
 use crate::power::{PowerInfo, PowerProvider};
 use crate::types::PowerMode;
 
@@ -29,17 +43,10 @@ struct PowerSample {
 }
 
 type IOReportSubscriptionRef = *const c_void;
-type CFArrayRef = *const c_void;
 
 #[link(name = "IOReport", kind = "dylib")]
 extern "C" {
-    fn IOReportCopyChannelsInGroup(
-        a: CFStringRef,
-        b: CFStringRef,
-        c: u64,
-        d: u64,
-        e: u64,
-    ) -> CFDictionaryRef;
+    fn IOReportCopyAllChannels(a: u64, b: u64) -> CFDictionaryRef;
 
     fn IOReportCreateSubscription(
         a: *const c_void,
@@ -62,14 +69,15 @@ extern "C" {
     ) -> CFDictionaryRef;
 
     fn IOReportChannelGetGroup(a: CFDictionaryRef) -> CFStringRef;
+    fn IOReportChannelGetSubGroup(a: CFDictionaryRef) -> CFStringRef;
     fn IOReportChannelGetChannelName(a: CFDictionaryRef) -> CFStringRef;
+    fn IOReportChannelGetChannelID(a: CFDictionaryRef) -> u64;
+    fn IOReportChannelGetDriverID(a: CFDictionaryRef) -> u64;
     fn IOReportChannelGetUnitLabel(a: CFDictionaryRef) -> CFStringRef;
     fn IOReportSimpleGetIntegerValue(a: CFDictionaryRef, b: i32) -> i64;
-}
-
-extern "C" {
-    fn CFArrayGetCount(arr: CFArrayRef) -> isize;
-    fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: isize) -> *const c_void;
+    fn IOReportStateGetCount(a: CFDictionaryRef) -> i32;
+    fn IOReportStateGetNameForIndex(a: CFDictionaryRef, b: i32) -> CFStringRef;
+    fn IOReportStateGetResidency(a: CFDictionaryRef, b: i32) -> i64;
 }
 
 #[link(name = "IOKit", kind = "framework")]
@@ -81,183 +89,43 @@ extern "C" {
         existing: *mut u32,
     ) -> i32;
     fn IOIteratorNext(iterator: u32) -> u32;
-    fn IORegistryEntryGetName(entry: u32, name: *mut i8) -> i32;
-    fn IOServiceOpen(device: u32, a: u32, b: u32, c: *mut u32) -> i32;
-    fn IOServiceClose(conn: u32) -> i32;
     fn IOObjectRelease(obj: u32) -> u32;
-    fn IOConnectCallStructMethod(
-        conn: u32,
-        selector: u32,
-        ival: *const c_void,
-        isize: usize,
-        oval: *mut c_void,
-        osize: *mut usize,
+    fn IORegistryEntryGetRegistryEntryID(entry: u32, entryID: *mut u64) -> i32;
+    fn IORegistryEntryCreateCFProperties(
+        entry: u32,
+        properties: *mut CFMutableDictionaryRef,
+        allocator: CFAllocatorRef,
+        options: u32,
     ) -> i32;
-    fn mach_task_self() -> u32;
 }
 
-#[repr(C)]
-#[derive(Debug, Default)]
-struct KeyDataVer {
-    major: u8,
-    minor: u8,
-    build: u8,
-    reserved: u8,
-    release: u16,
-}
-
-#[repr(C)]
-#[derive(Debug, Default)]
-struct PLimitData {
-    version: u16,
-    length: u16,
-    cpu_p_limit: u32,
-    gpu_p_limit: u32,
-    mem_p_limit: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-struct KeyInfo {
-    data_size: u32,
-    data_type: u32,
-    data_attributes: u8,
-}
-
-#[repr(C)]
-#[derive(Debug, Default)]
-struct KeyData {
-    key: u32,
-    vers: KeyDataVer,
-    p_limit_data: PLimitData,
-    key_info: KeyInfo,
-    result: u8,
-    status: u8,
-    data8: u8,
-    data32: u32,
-    bytes: [u8; 32],
-}
-
-struct Smc {
-    conn: u32,
-    keys: HashMap<u32, KeyInfo>,
-}
-
-impl Smc {
-    fn new() -> Option<Self> {
-        let service_name = std::ffi::CString::new("AppleSMC").ok()?;
-
-        unsafe {
-            let service = IOServiceMatching(service_name.as_ptr());
-            let mut existing = 0u32;
-            if IOServiceGetMatchingServices(0, service, &mut existing) != 0 {
-                return None;
-            }
-
-            let mut conn = 0u32;
-            loop {
-                let device = IOIteratorNext(existing);
-                if device == 0 {
-                    break;
-                }
-
-                let mut name = [0i8; 128];
-                if IORegistryEntryGetName(device, name.as_mut_ptr()) == 0 {
-                    let name_str = std::ffi::CStr::from_ptr(name.as_ptr())
-                        .to_string_lossy()
-                        .to_string();
-                    if name_str == "AppleSMCKeysEndpoint"
-                        && IOServiceOpen(device, mach_task_self(), 0, &mut conn) == 0
-                    {
-                        IOObjectRelease(existing);
-                        return Some(Self {
-                            conn,
-                            keys: HashMap::new(),
-                        });
-                    }
-                }
-            }
-
-            IOObjectRelease(existing);
-            None
-        }
-    }
-
-    fn read(&self, input: &KeyData) -> Option<KeyData> {
-        let ival = input as *const _ as _;
-        let ilen = size_of::<KeyData>();
-        let mut oval = KeyData::default();
-        let mut olen = size_of::<KeyData>();
-
-        let rs = unsafe {
-            IOConnectCallStructMethod(
-                self.conn,
-                2,
-                ival,
-                ilen,
-                &mut oval as *mut _ as _,
-                &mut olen,
-            )
-        };
-
-        if rs != 0 || oval.result != 0 {
+fn sysctl_str(name: &str) -> Option<String> {
+    let cname = CString::new(name).ok()?;
+    unsafe {
+        let mut size: usize = 0;
+        if libc::sysctlbyname(cname.as_ptr(), null_mut(), &mut size, null_mut(), 0) != 0
+            || size == 0
+        {
             return None;
         }
-
-        Some(oval)
-    }
-
-    fn read_key_info(&mut self, key: &str) -> Option<KeyInfo> {
-        if key.len() != 4 {
+        let mut buf = vec![0u8; size];
+        if libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+            null_mut(),
+            0,
+        ) != 0
+        {
             return None;
         }
-
-        let key_fourcc = key.bytes().fold(0u32, |acc, x| (acc << 8) + x as u32);
-        if let Some(ki) = self.keys.get(&key_fourcc) {
-            return Some(*ki);
-        }
-
-        let ival = KeyData {
-            data8: 9,
-            key: key_fourcc,
-            ..Default::default()
-        };
-        let oval = self.read(&ival)?;
-        self.keys.insert(key_fourcc, oval.key_info);
-        Some(oval.key_info)
-    }
-
-    fn read_val(&mut self, key: &str) -> Option<Vec<u8>> {
-        let key_info = self.read_key_info(key)?;
-        let key_fourcc = key.bytes().fold(0u32, |acc, x| (acc << 8) + x as u32);
-
-        let ival = KeyData {
-            data8: 5,
-            key: key_fourcc,
-            key_info,
-            ..Default::default()
-        };
-        let oval = self.read(&ival)?;
-
-        Some(oval.bytes[0..key_info.data_size as usize].to_vec())
-    }
-
-    fn read_system_power(&mut self) -> Option<f32> {
-        let data = self.read_val("PSTR")?;
-        if data.len() >= 4 {
-            Some(f32::from_le_bytes([data[0], data[1], data[2], data[3]]))
-        } else {
-            None
-        }
+        buf.truncate(size.saturating_sub(1));
+        String::from_utf8(buf).ok()
     }
 }
 
-impl Drop for Smc {
-    fn drop(&mut self) {
-        unsafe {
-            IOServiceClose(self.conn);
-        }
-    }
+fn macos_major_version(os_version: &str) -> Option<u32> {
+    os_version.split('.').next()?.parse().ok()
 }
 
 fn cfstr(val: &str) -> CFStringRef {
@@ -278,8 +146,9 @@ fn from_cfstr(val: CFStringRef) -> String {
         return String::new();
     }
     unsafe {
-        let mut buf = [0i8; 128];
-        if CFStringGetCString(val, buf.as_mut_ptr(), 128, kCFStringEncodingUTF8) == 0 {
+        let mut buf = [0i8; 256];
+        if CFStringGetCString(val, buf.as_mut_ptr(), buf.len() as isize, kCFStringEncodingUTF8) == 0
+        {
             return String::new();
         }
         std::ffi::CStr::from_ptr(buf.as_ptr())
@@ -299,6 +168,200 @@ fn cfdict_get_val(dict: CFDictionaryRef, key: &str) -> Option<CFTypeRef> {
             Some(val)
         }
     }
+}
+
+fn get_residencies(item: CFDictionaryRef) -> Vec<(String, i64)> {
+    let count = unsafe { IOReportStateGetCount(item) };
+    if count <= 0 {
+        return Vec::new();
+    }
+
+    let mut res = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let name = from_cfstr(unsafe { IOReportStateGetNameForIndex(item, i) });
+        let val = unsafe { IOReportStateGetResidency(item, i) };
+        res.push((name, val));
+    }
+    res
+}
+
+fn is_clpc_energy_channel(group: &str, subgroup: &str, channel: &str, unit: &str) -> bool {
+    group == "CLPC"
+        && subgroup == "Energy Counters"
+        && matches!(
+            channel,
+            "CPU Energy" | "GPU Energy" | "ANE" | "DRAM" | "DCS" | "Package Energy" | "AVE" | "ISP"
+        )
+        && matches!(unit, "nJ" | "mJ")
+}
+
+/// PMP `Energy` histograms of CPU clusters (`EACC0`, `PACC0`, `MACC1`, `PACC0 SRAM`),
+/// including per-die groups (`PMP0`, `PMP1`, ...).
+fn is_pmp_cpu_channel(group: &str, subgroup: &str, channel: &str) -> bool {
+    let die = group
+        .strip_prefix("PMP")
+        .is_some_and(|x| x.bytes().all(|b| b.is_ascii_digit()));
+    let name = channel.strip_suffix(" SRAM").unwrap_or(channel).as_bytes();
+    let cluster = name.len() >= 4
+        && name[0].is_ascii_uppercase()
+        && &name[1..4] == b"ACC"
+        && name[4..].iter().all(u8::is_ascii_digit);
+    die && subgroup == "Energy" && cluster
+}
+
+fn is_pmp_ane_channel(group: &str, subgroup: &str, channel: &str, unit: &str) -> bool {
+    group == "PMP"
+        && subgroup == "Energy Counters"
+        && channel.starts_with("ANE")
+        && matches!(unit, "mJ" | "uJ" | "nJ")
+}
+
+fn is_pmp_mem_channel(group: &str, subgroup: &str, channel: &str, unit: &str) -> bool {
+    group == "PMP"
+        && subgroup == "Energy Counters"
+        && (channel.starts_with("DRAM") || channel.starts_with("DCS"))
+        && matches!(unit, "mJ" | "uJ" | "nJ")
+}
+
+fn is_energy_model_channel(group: &str, channel: &str) -> bool {
+    if group != "Energy Model" {
+        return false;
+    }
+    channel == "GPU Energy"
+        || channel == "GPU"
+        || channel.ends_with("CPU Energy")
+        || channel.starts_with("ANE")
+        || channel.starts_with("DRAM")
+        || channel.starts_with("DCS")
+        || channel.starts_with("GPU SRAM")
+}
+
+fn channel_filter(
+    group: &str,
+    subgroup: &str,
+    channel: &str,
+    unit: &str,
+    include_pmp_cpu: bool,
+) -> bool {
+    is_clpc_energy_channel(group, subgroup, channel, unit)
+        || is_energy_model_channel(group, channel)
+        || is_pmp_ane_channel(group, subgroup, channel, unit)
+        || is_pmp_mem_channel(group, subgroup, channel, unit)
+        || (include_pmp_cpu && is_pmp_cpu_channel(group, subgroup, channel))
+}
+
+fn make_clpc_energy_channel(
+    driver: u64,
+    id: u64,
+    name: &str,
+    unit: &str,
+) -> CFMutableDictionary<CFString, core_foundation::base::CFType> {
+    // IOReportTypes.h: simple integer (1), power category (2), 1 element; energy in nJ or mJ.
+    let channel_type = 1i64 | (2 << 16) | (1 << 32);
+    let unit_code = (3i64 << 56) | ((if unit == "mJ" { 124i64 } else { 118 }) << 32);
+
+    let legend = CFArray::from_CFTypes(&[
+        CFNumber::from(id as i64).into_CFType(),
+        CFNumber::from(channel_type).into_CFType(),
+        CFString::new(name).into_CFType(),
+    ]);
+    let info = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("IOReportChannelUnit"),
+        CFNumber::from(unit_code),
+    )]);
+    let channel = CFDictionary::from_CFType_pairs(&[
+        (
+            CFString::new("DriverID"),
+            CFNumber::from(driver as i64).into_CFType(),
+        ),
+        (
+            CFString::new("DriverName"),
+            CFString::new("AppleCLPC").into_CFType(),
+        ),
+        (
+            CFString::new("IOReportGroupName"),
+            CFString::new("CLPC").into_CFType(),
+        ),
+        (
+            CFString::new("IOReportSubGroupName"),
+            CFString::new("Energy Counters").into_CFType(),
+        ),
+        (CFString::new("IOReportChannelInfo"), info.into_CFType()),
+        (CFString::new("LegendChannel"), legend.into_CFType()),
+    ]);
+
+    CFMutableDictionary::from(&channel)
+}
+
+fn append_clpc_channels(selected: CFMutableArrayRef, os_version: &str) -> bool {
+    let Ok(service_name) = CString::new("AppleCLPC") else {
+        return false;
+    };
+
+    let mut added_cpu = false;
+
+    unsafe {
+        let matching = IOServiceMatching(service_name.as_ptr());
+        if matching.is_null() {
+            return false;
+        }
+        let mut iter = 0u32;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
+            return false;
+        }
+
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+
+            let mut driver_id = 0u64;
+            let got_id = IORegistryEntryGetRegistryEntryID(entry, &mut driver_id) == 0;
+            let mut props: CFMutableDictionaryRef = null_mut();
+            let got_props = got_id
+                && IORegistryEntryCreateCFProperties(entry, &mut props, kCFAllocatorDefault, 0)
+                    == 0
+                && !props.is_null();
+
+            IOObjectRelease(entry);
+
+            if !got_props {
+                continue;
+            }
+
+            let bundle = cfdict_get_val(props as CFDictionaryRef, "CFBundleIdentifier")
+                .map(|v| from_cfstr(v as CFStringRef));
+            CFRelease(props as _);
+
+            let Some(bundle) = bundle else {
+                continue;
+            };
+            let Some(channels) = clpc::energy_channels(&bundle, os_version) else {
+                continue;
+            };
+
+            for (id, name, unit) in channels {
+                let exists = (0..CFArrayGetCount(selected)).any(|i| {
+                    let item = CFArrayGetValueAtIndex(selected, i) as CFDictionaryRef;
+                    IOReportChannelGetDriverID(item) == driver_id
+                        && IOReportChannelGetChannelID(item) as u32 == id as u32
+                });
+
+                if !exists {
+                    let channel = make_clpc_energy_channel(driver_id, id, name, unit);
+                    CFArrayAppendValue(selected, channel.to_void());
+                    if name == "CPU Energy" {
+                        added_cpu = true;
+                    }
+                }
+            }
+        }
+
+        IOObjectRelease(iter);
+    }
+
+    added_cpu
 }
 
 struct IOReportIterator {
@@ -331,9 +394,11 @@ impl Drop for IOReportIterator {
 
 struct ChannelData {
     group: String,
+    subgroup: String,
     channel: String,
     unit: String,
     value: i64,
+    item: CFDictionaryRef,
 }
 
 impl Iterator for IOReportIterator {
@@ -352,6 +417,7 @@ impl Iterator for IOReportIterator {
         }
 
         let group = from_cfstr(unsafe { IOReportChannelGetGroup(item) });
+        let subgroup = from_cfstr(unsafe { IOReportChannelGetSubGroup(item) });
         let channel = from_cfstr(unsafe { IOReportChannelGetChannelName(item) });
         let unit = from_cfstr(unsafe { IOReportChannelGetUnitLabel(item) })
             .trim()
@@ -360,9 +426,11 @@ impl Iterator for IOReportIterator {
 
         Some(ChannelData {
             group,
+            subgroup,
             channel,
             unit,
             value,
+            item,
         })
     }
 }
@@ -373,43 +441,117 @@ struct IOReportSubscription {
 }
 
 impl IOReportSubscription {
-    fn new() -> Option<Self> {
+    fn new(os_version: &str, em_freezes: bool) -> Option<Self> {
+        let sub = Self::build(os_version, false)?;
+        // If on macOS 27+ and CLPC CPU Energy isn't available (e.g., future unknown chip
+        // or macOS 28+), rebuild with PMP CPU power histograms enabled as backup.
+        if em_freezes && !sub.has_channel("CLPC", "CPU Energy") {
+            return Self::build(os_version, true).or(Some(sub));
+        }
+        Some(sub)
+    }
+
+    fn build(os_version: &str, include_pmp_cpu: bool) -> Option<Self> {
         unsafe {
-            let group = cfstr("Energy Model");
-            let chan = IOReportCopyChannelsInGroup(group, null(), 0, 0, 0);
-            CFRelease(group as _);
+            let all = IOReportCopyAllChannels(0, 0);
+            if all.is_null() {
+                return None;
+            }
 
+            let Some(all_items) = cfdict_get_val(all, "IOReportChannels") else {
+                CFRelease(all as _);
+                return None;
+            };
+            let all_items = all_items as CFArrayRef;
+
+            let dict_count = CFDictionaryGetCount(all);
+            let chan = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, dict_count, all);
             if chan.is_null() {
+                CFRelease(all as _);
                 return None;
             }
 
-            if cfdict_get_val(chan, "IOReportChannels").is_none() {
+            let selected = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+            if selected.is_null() {
                 CFRelease(chan as _);
+                CFRelease(all as _);
                 return None;
             }
 
-            let count = CFDictionaryGetCount(chan);
-            let channels = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, count, chan);
+            let total = CFArrayGetCount(all_items);
+            for i in 0..total {
+                let item = CFArrayGetValueAtIndex(all_items, i) as CFDictionaryRef;
+                if item.is_null() {
+                    continue;
+                }
+                let group = from_cfstr(IOReportChannelGetGroup(item));
+                let subgroup = from_cfstr(IOReportChannelGetSubGroup(item));
+                let channel = from_cfstr(IOReportChannelGetChannelName(item));
+                let unit = from_cfstr(IOReportChannelGetUnitLabel(item))
+                    .trim()
+                    .to_string();
+
+                if channel_filter(&group, &subgroup, &channel, &unit, include_pmp_cpu) {
+                    CFArrayAppendValue(selected, item as _);
+                }
+            }
+
+            let _ = append_clpc_channels(selected, os_version);
+
+            if CFArrayGetCount(selected) == 0 {
+                CFRelease(selected as _);
+                CFRelease(chan as _);
+                CFRelease(all as _);
+                return None;
+            }
+
+            let key = cfstr("IOReportChannels");
+            CFDictionarySetValue(chan, key as _, selected as _);
+            CFRelease(key as _);
+
+            let mut sub_dict: CFMutableDictionaryRef = null_mut();
+            let subscription = IOReportCreateSubscription(null(), chan, &mut sub_dict, 0, null());
+
+            CFRelease(selected as _);
             CFRelease(chan as _);
+            CFRelease(all as _);
 
-            if channels.is_null() {
-                return None;
-            }
-
-            let mut sub_dict: CFMutableDictionaryRef = null::<c_void>() as _;
-            let subscription =
-                IOReportCreateSubscription(null(), channels, &mut sub_dict, 0, null());
-
-            if subscription.is_null() {
-                CFRelease(channels as _);
+            if subscription.is_null() || sub_dict.is_null() {
+                if !subscription.is_null() {
+                    CFRelease(subscription as _);
+                }
+                if !sub_dict.is_null() {
+                    CFRelease(sub_dict as _);
+                }
                 return None;
             }
 
             Some(Self {
                 subscription,
-                channels,
+                channels: sub_dict,
             })
         }
+    }
+
+    fn has_channel(&self, group: &str, channel: &str) -> bool {
+        let Some(items) = cfdict_get_val(self.channels as CFDictionaryRef, "IOReportChannels")
+        else {
+            return false;
+        };
+        let items = items as CFArrayRef;
+        let count = unsafe { CFArrayGetCount(items) };
+        for i in 0..count {
+            let item = unsafe { CFArrayGetValueAtIndex(items, i) } as CFDictionaryRef;
+            if item.is_null() {
+                continue;
+            }
+            let g = from_cfstr(unsafe { IOReportChannelGetGroup(item) });
+            let c = from_cfstr(unsafe { IOReportChannelGetChannelName(item) });
+            if g == group && c == channel {
+                return true;
+            }
+        }
+        false
     }
 
     fn sample(&self) -> Option<CFDictionaryRef> {
@@ -426,14 +568,139 @@ impl Drop for IOReportSubscription {
     fn drop(&mut self) {
         unsafe {
             CFRelease(self.channels as _);
+            CFRelease(self.subscription as _);
         }
     }
+}
+
+/// Multi-source power aggregator prioritizing reliable telemetry per macOS generation.
+#[derive(Default)]
+struct PowerSources {
+    clpc: Option<f32>,
+    energy_model: Option<f32>,
+    pmp: Option<f32>,
+    em_freezes: bool,
+    sys: Option<f32>,
+}
+
+impl PowerSources {
+    fn new(em_freezes: bool, sys: Option<f32>) -> Self {
+        Self {
+            em_freezes,
+            sys,
+            ..Default::default()
+        }
+    }
+
+    fn add_clpc(&mut self, watts: f32) {
+        if watts.is_finite() && watts >= 0.0 {
+            *self.clpc.get_or_insert(0.0) += watts;
+        }
+    }
+
+    fn add_energy_model(&mut self, watts: f32) {
+        if watts.is_finite() && watts >= 0.0 {
+            *self.energy_model.get_or_insert(0.0) += watts;
+        }
+    }
+
+    fn add_pmp(&mut self, watts: f32) {
+        if watts.is_finite() && watts >= 0.0 {
+            *self.pmp.get_or_insert(0.0) += watts;
+        }
+    }
+
+    fn best(&self, smc: impl FnOnce() -> Option<f32>) -> Option<f32> {
+        if !self.em_freezes {
+            return self.clpc.or(self.energy_model).or(self.pmp).or_else(smc);
+        }
+
+        // On macOS 27+, `Energy Model` counters can freeze at 0 and later catch up in
+        // a massive single-sample spike. Prefer CLPC counters (including valid 0.0 idle),
+        // then PMP histograms/counters, then spike-checked Energy Model, then SMC.
+        self.clpc
+            .or_else(|| first_valid([self.pmp, self.energy_model], smc, self.sys))
+    }
+}
+
+fn is_spike(watts: f32, sys: Option<f32>) -> bool {
+    sys.is_some_and(|sys| sys > 0.0 && watts > 10.0 * sys + 100.0)
+}
+
+fn first_valid(
+    watts: [Option<f32>; 2],
+    smc: impl FnOnce() -> Option<f32>,
+    sys: Option<f32>,
+) -> Option<f32> {
+    let mut first = None;
+    for w in watts.into_iter().chain(std::iter::once_with(smc)).flatten() {
+        let checked = if is_spike(w, sys) { 0.0 } else { w };
+        if checked > 0.0 {
+            return Some(checked);
+        }
+        first = first.or(Some(checked));
+    }
+    first
+}
+
+fn checked_power(watts: f32, sys: Option<f32>) -> f32 {
+    if sys.is_some_and(|sys| sys > 0.0 && watts > sys) {
+        0.0
+    } else {
+        watts
+    }
+}
+
+/// Compute average watts from a PMP power histogram (`"0.250W"`, `"1W"`, ...),
+/// treating the lowest idle bin as 0 W.
+fn histogram_watts(residencies: &[(String, i64)]) -> Option<f32> {
+    if residencies.len() < 2 {
+        return None;
+    }
+
+    let mut total = 0.0f64;
+    let mut watts = 0.0f64;
+    for (i, (name, residency)) in residencies.iter().enumerate() {
+        let bin: f64 = name.trim().strip_suffix('W')?.parse().ok()?;
+        if !bin.is_finite() || bin < 0.0 || *residency < 0 {
+            return None;
+        }
+        total += *residency as f64;
+        if i > 0 {
+            watts += bin * *residency as f64;
+        }
+    }
+
+    Some(if total == 0.0 {
+        0.0
+    } else {
+        (watts / total) as f32
+    })
+}
+
+fn pmp_cpu_watts(channels: &[(bool, Option<f32>)]) -> Option<f32> {
+    let use_bare = channels.iter().any(|&(in_pmp, _)| in_pmp);
+    let mut iter = channels
+        .iter()
+        .filter(|&&(in_pmp, _)| in_pmp == use_bare)
+        .map(|&(_, watts)| watts)
+        .peekable();
+    iter.peek()?;
+    let mut sum = 0.0f32;
+    for w in iter {
+        let val = w.filter(|x| x.is_finite() && *x >= 0.0)?;
+        sum += val;
+    }
+    Some(sum)
 }
 
 pub struct MacOSPower {
     info: PowerInfo,
     subscription: Option<IOReportSubscription>,
     smc: Option<Smc>,
+    smc_ram_keys: Vec<String>,
+    has_battery: bool,
+    em_freezes: bool,
     last_sample: Option<CFDictionaryRef>,
     last_sample_time: Option<Instant>,
     cpu_power: f32,
@@ -446,13 +713,32 @@ pub struct MacOSPower {
 
 impl PowerProvider for MacOSPower {
     fn new() -> Result<Self> {
-        let subscription = IOReportSubscription::new();
-        let smc = Smc::new();
+        let os_version = sysctl_str("kern.osproductversion").unwrap_or_default();
+        let em_freezes = macos_major_version(&os_version).is_some_and(|v| v >= 27);
+        let subscription = IOReportSubscription::new(&os_version, em_freezes);
+        let mut smc = Smc::new();
+        let smc_ram_keys = smc
+            .as_mut()
+            .map(|s| {
+                let mut keys: Vec<String> = s
+                    .read_all_key_names()
+                    .into_iter()
+                    .filter(|k| is_ram_power_key(k))
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            })
+            .unwrap_or_default();
+        let has_battery = MacOSBattery::is_available();
 
         let mut provider = Self {
             info: PowerInfo::default(),
             subscription,
             smc,
+            smc_ram_keys,
+            has_battery,
+            em_freezes,
             last_sample: None,
             last_sample_time: None,
             cpu_power: 0.0,
@@ -463,12 +749,16 @@ impl PowerProvider for MacOSPower {
             samples: VecDeque::with_capacity(SMOOTHING_SAMPLE_COUNT),
         };
 
+        let sys_watts = provider.read_smc_system_power();
+
         if let Some(ref sub) = provider.subscription {
             if let Some(sample1) = sub.sample() {
+                let t0 = Instant::now();
                 std::thread::sleep(Duration::from_millis(100));
                 if let Some(sample2) = sub.sample() {
-                    let elapsed = Duration::from_millis(100);
-                    provider.calculate_power_from_delta(sample1, sample2, elapsed);
+                    let elapsed = t0.elapsed();
+                    provider.calculate_power_from_delta(sample1, sample2, elapsed, sys_watts);
+                    unsafe { CFRelease(sample1 as _) };
                     provider.last_sample = Some(sample2);
                     provider.last_sample_time = Some(Instant::now());
                 } else {
@@ -477,7 +767,7 @@ impl PowerProvider for MacOSPower {
             }
         }
 
-        provider.refresh_system_power();
+        provider.apply_system_power(sys_watts);
         provider.refresh_power_mode();
         provider.record_sample();
         provider.update_info();
@@ -485,8 +775,9 @@ impl PowerProvider for MacOSPower {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        self.refresh_power_metrics();
-        self.refresh_system_power();
+        let sys_watts = self.read_smc_system_power();
+        self.refresh_power_metrics(sys_watts);
+        self.apply_system_power(sys_watts);
         self.refresh_power_mode();
         self.record_sample();
         self.update_info();
@@ -530,17 +821,21 @@ impl MacOSPower {
         sum / self.samples.len() as f32
     }
 
-    fn refresh_system_power(&mut self) {
-        if let Some(ref mut smc) = self.smc {
-            if let Some(power) = smc.read_system_power() {
-                self.system_power = power.max(self.package_power);
-                return;
-            }
-        }
-        self.system_power = self.package_power;
+    fn read_smc_system_power(&mut self) -> Option<f32> {
+        self.smc
+            .as_mut()
+            .and_then(|s| s.read_system_power(self.has_battery))
     }
 
-    fn refresh_power_metrics(&mut self) {
+    fn apply_system_power(&mut self, sys_watts: Option<f32>) {
+        if let Some(power) = sys_watts {
+            self.system_power = power.max(self.package_power);
+        } else {
+            self.system_power = self.package_power;
+        }
+    }
+
+    fn refresh_power_metrics(&mut self, sys_watts: Option<f32>) {
         let Some(ref subscription) = self.subscription else {
             self.fallback_power_estimate();
             return;
@@ -558,7 +853,7 @@ impl MacOSPower {
         };
 
         let elapsed = prev_time.elapsed();
-        self.calculate_power_from_delta(prev_sample, current_sample, elapsed);
+        self.calculate_power_from_delta(prev_sample, current_sample, elapsed, sys_watts);
 
         unsafe {
             CFRelease(prev_sample as _);
@@ -573,6 +868,7 @@ impl MacOSPower {
         prev: CFDictionaryRef,
         current: CFDictionaryRef,
         elapsed: Duration,
+        sys_watts: Option<f32>,
     ) {
         let delta = unsafe { IOReportCreateSamplesDelta(prev, current, null()) };
         if delta.is_null() {
@@ -580,52 +876,121 @@ impl MacOSPower {
             return;
         }
 
-        let elapsed_ms = elapsed.as_millis() as u64;
-        if elapsed_ms == 0 {
+        let elapsed_secs = elapsed.as_secs_f64();
+        if elapsed_secs < 1e-6 {
             unsafe { CFRelease(delta as _) };
             return;
         }
 
-        let mut cpu_power: f32 = 0.0;
-        let mut gpu_power: f32 = 0.0;
-        let mut ane_power: f32 = 0.0;
-        let mut other_power: f32 = 0.0;
+        let mut cpu_src = PowerSources::new(self.em_freezes, sys_watts);
+        let mut gpu_src = PowerSources::new(self.em_freezes, sys_watts);
+        let mut ane_src = PowerSources::new(self.em_freezes, sys_watts);
+        let mut ram_src = PowerSources::new(self.em_freezes, sys_watts);
+        let mut dcs_src = PowerSources::new(self.em_freezes, sys_watts);
+        let mut chip_src = PowerSources::default();
+        let mut media_src = PowerSources::default();
+        let mut gpu_sram_em = 0.0f32;
+        let mut legacy_gpu_em: Option<f32> = None;
+        let mut pmp_cpu = Vec::new();
 
         if let Some(iter) = IOReportIterator::new(delta) {
             for ch in iter {
-                if ch.group != "Energy Model" {
+                if is_clpc_energy_channel(&ch.group, &ch.subgroup, &ch.channel, &ch.unit) {
+                    if let Some(w) = energy_to_watts(ch.value, &ch.unit, elapsed_secs) {
+                        match ch.channel.as_str() {
+                            "CPU Energy" => cpu_src.add_clpc(w),
+                            "GPU Energy" => gpu_src.add_clpc(w),
+                            "ANE" => ane_src.add_clpc(w),
+                            "DRAM" => ram_src.add_clpc(w),
+                            "DCS" => dcs_src.add_clpc(w),
+                            "Package Energy" => chip_src.add_clpc(w),
+                            "AVE" | "ISP" => media_src.add_clpc(w),
+                            _ => {}
+                        }
+                    }
                     continue;
                 }
 
-                let watts = match energy_to_watts(ch.value, &ch.unit, elapsed_ms) {
-                    Some(w) => w,
-                    None => continue,
-                };
+                if ch.group == "Energy Model" {
+                    let Some(w) = energy_to_watts(ch.value, &ch.unit, elapsed_secs) else {
+                        continue;
+                    };
 
-                let channel_lower = ch.channel.to_lowercase();
-                if channel_lower.contains("gpu") {
-                    gpu_power += watts;
-                } else if channel_lower.contains("cpu") || channel_lower.starts_with("pacc") {
-                    cpu_power += watts;
-                } else if channel_lower.starts_with("ane") {
-                    ane_power += watts;
-                } else if channel_lower.contains("amcc")
-                    || channel_lower.contains("dcs")
-                    || channel_lower.contains("dram")
-                    || channel_lower.contains("isp")
-                    || channel_lower.contains("pmp")
-                    || channel_lower.contains("nub")
-                    || channel_lower.contains("soc")
-                {
-                    other_power += watts;
+                    match ch.channel.as_str() {
+                        "GPU Energy" => gpu_src.add_energy_model(w),
+                        "GPU" => *legacy_gpu_em.get_or_insert(0.0) += w,
+                        c if c.ends_with("CPU Energy") => cpu_src.add_energy_model(w),
+                        c if c.starts_with("ANE") => ane_src.add_energy_model(w),
+                        c if c.starts_with("DRAM") => ram_src.add_energy_model(w),
+                        c if c.starts_with("DCS") => dcs_src.add_energy_model(w),
+                        c if c.starts_with("GPU SRAM") && w >= 0.0 => gpu_sram_em += w,
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                if is_pmp_cpu_channel(&ch.group, &ch.subgroup, &ch.channel) {
+                    let watts = histogram_watts(&get_residencies(ch.item));
+                    pmp_cpu.push((ch.group == "PMP", watts));
+                    continue;
+                }
+
+                if is_pmp_ane_channel(&ch.group, &ch.subgroup, &ch.channel, &ch.unit) {
+                    if let Some(w) = energy_to_watts(ch.value, &ch.unit, elapsed_secs) {
+                        ane_src.add_pmp(w);
+                    }
+                    continue;
+                }
+
+                if is_pmp_mem_channel(&ch.group, &ch.subgroup, &ch.channel, &ch.unit) {
+                    if let Some(w) = energy_to_watts(ch.value, &ch.unit, elapsed_secs) {
+                        if ch.channel.starts_with("DCS") {
+                            dcs_src.add_pmp(w);
+                        } else {
+                            ram_src.add_pmp(w);
+                        }
+                    }
                 }
             }
         }
 
+        // Only fall back to legacy "GPU" Energy Model channel if "GPU Energy" was absent.
+        if gpu_src.energy_model.is_none() {
+            if let Some(w) = legacy_gpu_em {
+                gpu_src.add_energy_model(w);
+            }
+        }
+
+        cpu_src.pmp = pmp_cpu_watts(&pmp_cpu);
+
+        let cpu_power = cpu_src.best(|| None).unwrap_or(0.0);
+        let gpu_power = gpu_src.best(|| None).unwrap_or(0.0);
+        let ane_power = ane_src.best(|| None).unwrap_or(0.0);
+        let smc_ram = || {
+            self.smc
+                .as_mut()
+                .and_then(|s| s.read_dram_power(&self.smc_ram_keys))
+        };
+        let ram_power = checked_power(ram_src.best(smc_ram).unwrap_or(0.0), sys_watts);
+        let dcs_power = dcs_src
+            .best(|| None)
+            .map(|w| checked_power(w, sys_watts))
+            .unwrap_or(0.0);
+        let media_power = media_src.clpc.unwrap_or(0.0);
+        let gpu_sram = if gpu_src.clpc.is_some() {
+            0.0
+        } else {
+            checked_power(gpu_sram_em, sys_watts)
+        };
+
+        let parts_sum =
+            cpu_power + gpu_power + ane_power + ram_power + dcs_power + media_power + gpu_sram;
+        let clpc_package = checked_power(chip_src.clpc.unwrap_or(0.0), sys_watts);
+
         self.cpu_power = cpu_power;
         self.gpu_power = gpu_power;
         self.ane_power = ane_power;
-        self.package_power = cpu_power + gpu_power + ane_power + other_power;
+        self.package_power = clpc_package.max(parts_sum);
     }
 
     fn fallback_power_estimate(&mut self) {
@@ -636,8 +1001,9 @@ impl MacOSPower {
         std::thread::sleep(Duration::from_millis(50));
         sys.refresh_all();
 
+        let cpu_count = sys.cpus().len().max(1) as f32;
         let cpu_usage: f32 =
-            sys.cpus().iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32;
+            sys.cpus().iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() / cpu_count;
 
         let base_power = 2.0;
         let max_cpu_power = 15.0;
@@ -682,16 +1048,78 @@ impl Drop for MacOSPower {
     }
 }
 
-fn energy_to_watts(value: i64, unit: &str, duration_ms: u64) -> Option<f32> {
-    let val = value as f32;
-    let duration_sec = duration_ms as f32 / 1000.0;
-
+fn energy_to_watts(value: i64, unit: &str, duration_secs: f64) -> Option<f32> {
+    if duration_secs <= 0.0 || value < 0 {
+        return None;
+    }
+    let val = value as f64;
     let watts = match unit {
-        "mJ" => val / 1_000.0 / duration_sec,
-        "uJ" => val / 1_000_000.0 / duration_sec,
-        "nJ" => val / 1_000_000_000.0 / duration_sec,
+        "mJ" => val / 1_000.0 / duration_secs,
+        "uJ" => val / 1_000_000.0 / duration_secs,
+        "nJ" => val / 1_000_000_000.0 / duration_secs,
         _ => return None,
     };
 
-    Some(watts)
+    (watts.is_finite() && watts >= 0.0).then_some(watts as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_energy_units_accurately() {
+        assert!((energy_to_watts(500_000_000, "nJ", 0.5).unwrap() - 1.0).abs() < 1e-4);
+        assert!((energy_to_watts(1_000_000, "uJ", 0.25).unwrap() - 4.0).abs() < 1e-4);
+        assert!((energy_to_watts(250, "mJ", 0.5).unwrap() - 0.5).abs() < 1e-4);
+        assert!(energy_to_watts(-10, "nJ", 1.0).is_none());
+        assert!(energy_to_watts(100, "events", 1.0).is_none());
+    }
+
+    #[test]
+    fn prefers_clpc_on_macos_27_including_idle_zero() {
+        let mut src = PowerSources::new(true, Some(10.0));
+        src.add_clpc(0.0);
+        src.add_energy_model(5.0);
+        src.add_pmp(3.0);
+        assert_eq!(src.best(|| Some(1.0)), Some(0.0));
+    }
+
+    #[test]
+    fn filters_frozen_energy_model_catchup_spikes_on_macos_27() {
+        let mut src = PowerSources::new(true, Some(10.0));
+        src.add_energy_model(600.0);
+        assert_eq!(src.best(|| Some(1.2)), Some(1.2));
+
+        let mut src_with_pmp = PowerSources::new(true, Some(10.0));
+        src_with_pmp.add_energy_model(0.0);
+        src_with_pmp.add_pmp(2.4);
+        assert_eq!(src_with_pmp.best(|| None), Some(2.4));
+    }
+
+    #[test]
+    fn computes_pmp_histogram_watts() {
+        let bins: Vec<(String, i64)> = [("   1W", 2), ("4W", 1), ("6W", 1)]
+            .into_iter()
+            .map(|(n, r)| (n.to_string(), r))
+            .collect();
+        assert_eq!(histogram_watts(&bins), Some(2.5));
+        assert_eq!(histogram_watts(&[("1W".to_string(), 1)]), None);
+    }
+
+    #[test]
+    fn matches_pmp_cpu_channels() {
+        assert!(is_pmp_cpu_channel("PMP", "Energy", "EACC0"));
+        assert!(is_pmp_cpu_channel("PMP", "Energy", "PACC0 SRAM"));
+        assert!(is_pmp_cpu_channel("PMP1", "Energy", "MACC1"));
+        assert!(!is_pmp_cpu_channel("PMP", "Energy", "AGX"));
+        assert!(!is_pmp_cpu_channel("PMP", "Energy Counters", "PACC0"));
+    }
+
+    #[test]
+    fn parses_macos_major_version() {
+        assert_eq!(macos_major_version("27.2.1"), Some(27));
+        assert_eq!(macos_major_version("15.4"), Some(15));
+        assert_eq!(macos_major_version(""), None);
+    }
 }

@@ -127,6 +127,7 @@ impl From<&data::SystemInfo> for SystemSnapshot {
             os_version: s.os_version.clone(),
             p_cores: s.p_cores,
             e_cores: s.e_cores,
+            cores_label: s.cores_label.clone(),
         }
     }
 }

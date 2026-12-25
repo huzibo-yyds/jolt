@@ -192,7 +192,8 @@ impl ProcessData {
             let disk_usage = process.disk_usage();
             let status = ProcessState::from(process.status());
             let run_time_secs = process.run_time();
-            let total_cpu_time_secs = process.accumulated_cpu_time();
+            // `sysinfo::Process::accumulated_cpu_time()` returns milliseconds.
+            let total_cpu_time_secs = process.accumulated_cpu_time() / 1000;
 
             let command_args = process
                 .cmd()
@@ -264,9 +265,18 @@ impl ProcessData {
     pub fn kill_process(&self, pid: u32, signal: KillSignal) -> Result<()> {
         use std::process::Command;
 
-        Command::new("kill")
+        let output = Command::new("kill")
             .args([signal.as_arg(), &pid.to_string()])
             .output()?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(color_eyre::eyre::eyre!(
+                "Failed to kill process {}: {}",
+                pid,
+                stderr.trim()
+            ));
+        }
 
         Ok(())
     }

@@ -232,15 +232,29 @@ impl App {
                 }
             }
             Action::ConfirmKill => {
-                if let Some(ref process) = self.process_to_kill {
+                if let Some(process) = self.process_to_kill.take() {
                     let signal_label = match self.kill_signal {
                         KillSignal::Graceful => "gracefully",
                         KillSignal::Force => "forcefully",
                     };
-                    info!(pid = process.pid, name = %process.name, signal = signal_label, "Killing process");
-                    self.kill_process_impl(process.pid, self.kill_signal);
+                    if let Some(ref children) = process.children {
+                        if !children.is_empty() {
+                            for child in children {
+                                if child.is_killable {
+                                    info!(pid = child.pid, name = %child.name, signal = signal_label, "Killing grouped process");
+                                    self.kill_process_impl(child.pid, self.kill_signal);
+                                }
+                            }
+                        } else {
+                            info!(pid = process.pid, name = %process.name, signal = signal_label, "Killing process");
+                            self.kill_process_impl(process.pid, self.kill_signal);
+                        }
+                    } else {
+                        info!(pid = process.pid, name = %process.name, signal = signal_label, "Killing process");
+                        self.kill_process_impl(process.pid, self.kill_signal);
+                    }
+                    self.exit_selection_mode();
                 }
-                self.process_to_kill = None;
                 self.view = AppView::Main;
             }
             Action::CancelKill => {

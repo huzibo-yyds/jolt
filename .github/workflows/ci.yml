@@ -45,7 +45,7 @@ jobs:
     name: Rust Format
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ./cli

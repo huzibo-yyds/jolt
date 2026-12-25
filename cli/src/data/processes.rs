@@ -2,6 +2,8 @@ use color_eyre::eyre::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use sysinfo::Pid;
 use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 use crate::config::cache_dir;
@@ -177,7 +179,7 @@ impl ProcessData {
             let energy_impact = calculate_energy_impact(cpu, memory_mb as f32);
             let exe_path = process.exe().map(|p| p.to_path_buf());
 
-            let (display_name, cache_updated) = if let Some(ref path) = exe_path {
+            let (mut display_name, cache_updated) = if let Some(ref path) = exe_path {
                 let path_str = path.to_string_lossy().to_string();
                 if let Some(cached) = self.display_name_cache.get(&path_str) {
                     (cached.clone(), false)
@@ -208,13 +210,41 @@ impl ProcessData {
                 .map(|s| s.to_string_lossy().to_string())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let command_args = if !raw_args.is_empty() {
+            let mut command_args = if !raw_args.is_empty() {
                 raw_args
             } else if let Some(ref path) = exe_path {
                 path.to_string_lossy().to_string()
             } else {
                 binary_name.clone()
             };
+
+            // On macOS, attribute `.xpc` helper services (e.g. WebKit.WebContent,
+            // MTLCompilerService) to their responsible host application.
+            #[cfg(target_os = "macos")]
+            if exe_path
+                .as_deref()
+                .is_some_and(|p| p.to_string_lossy().contains(".xpc/"))
+            {
+                if let Some(rpid) = responsible_pid(pid_u32) {
+                    if rpid != pid_u32 {
+                        if let Some((host_name, host_cache_updated)) =
+                            resolve_host_app_name(&self.system, rpid, &mut self.display_name_cache)
+                        {
+                            if host_cache_updated {
+                                cache_dirty = true;
+                            }
+                            let (attributed_name, attributed_cmd) = format_xpc_attribution(
+                                &display_name,
+                                &command_args,
+                                &host_name,
+                                rpid,
+                            );
+                            display_name = attributed_name;
+                            command_args = attributed_cmd;
+                        }
+                    }
+                }
+            }
 
             let info = ProcessInfo {
                 pid: pid_u32,
@@ -453,5 +483,161 @@ fn save_display_name_cache(cache: &HashMap<String, String>) {
 
     if let Ok(content) = serde_json::to_string(cache) {
         let _ = fs::write(path, content);
+    }
+}
+
+/// Look up the responsible host PID for an XPC/helper process via macOS `libquarantine`.
+/// Loaded dynamically once via `dlopen`/`dlsym` so builds remain SDK-agnostic and
+/// runtime calls incur near-zero overhead.
+#[cfg(target_os = "macos")]
+fn responsible_pid(pid: u32) -> Option<u32> {
+    use std::sync::OnceLock;
+
+    type FnType = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+    static FN: OnceLock<Option<FnType>> = OnceLock::new();
+
+    let func = (*FN.get_or_init(|| unsafe {
+        let handle = libc::dlopen(
+            c"/usr/lib/system/libquarantine.dylib".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let sym = libc::dlsym(
+            handle,
+            c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+        );
+        if sym.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*mut libc::c_void, FnType>(sym))
+    }))?;
+
+    let rpid = unsafe { func(pid as libc::pid_t) };
+    (rpid > 0).then_some(rpid as u32)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_host_app_name(
+    system: &System,
+    rpid: u32,
+    display_name_cache: &mut HashMap<String, String>,
+) -> Option<(String, bool)> {
+    let host_proc = system.process(Pid::from_u32(rpid))?;
+    let host_bin = host_proc.name().to_string_lossy().to_string();
+
+    if let Some(exe_path) = host_proc.exe() {
+        let path_str = exe_path.to_string_lossy();
+        if let Some(appex_name) = extract_appex_host_name(&path_str) {
+            return Some((appex_name, false));
+        }
+
+        if let Some(cached) = display_name_cache.get(path_str.as_ref()) {
+            return Some((cached.clone(), false));
+        }
+
+        if let Some(name) = get_app_display_name(exe_path) {
+            display_name_cache.insert(path_str.into_owned(), name.clone());
+            return Some((name, true));
+        }
+    }
+
+    (!host_bin.is_empty()).then_some((host_bin, false))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_appex_host_name(path_str: &str) -> Option<String> {
+    let appex_end = path_str.find(".appex/")?;
+    let before = &path_str[..appex_end];
+    let appex_stem = before.rsplit('/').next()?.trim();
+    if appex_stem.is_empty() {
+        return None;
+    }
+
+    if let Some(app_end) = before.find(".app/") {
+        if let Some(app_stem) = before[..app_end].rsplit('/').next() {
+            let app_stem = app_stem.trim();
+            if !app_stem.is_empty()
+                && !appex_stem
+                    .to_lowercase()
+                    .contains(&app_stem.to_lowercase())
+            {
+                return Some(format!("{}/{}", app_stem, appex_stem));
+            }
+        }
+    }
+
+    Some(appex_stem.to_string())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn shorten_xpc_name(name: &str) -> &str {
+    name.strip_prefix("com.apple.").unwrap_or(name)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_xpc_attribution(
+    display_name: &str,
+    command_args: &str,
+    host_name: &str,
+    host_pid: u32,
+) -> (String, String) {
+    let short = shorten_xpc_name(display_name);
+    let attributed_name = if short.to_lowercase().contains(&host_name.to_lowercase()) {
+        short.to_string()
+    } else {
+        format!("{} [{}]", short, host_name)
+    };
+    let attributed_cmd = format!("[via {} ({})] {}", host_name, host_pid, command_args);
+    (attributed_name, attributed_cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_appex_host_names() {
+        assert_eq!(
+            extract_appex_host_name(
+                "/Applications/Obsidian.app/Contents/PlugIns/ObsidianQuickLook.appex/Contents/MacOS/ObsidianQuickLook"
+            ).as_deref(),
+            Some("ObsidianQuickLook")
+        );
+        assert_eq!(
+            extract_appex_host_name(
+                "/Applications/MyApp.app/Contents/PlugIns/QuickLookExt.appex/Contents/MacOS/QuickLookExt"
+            ).as_deref(),
+            Some("MyApp/QuickLookExt")
+        );
+        assert_eq!(
+            extract_appex_host_name("/Applications/WeChat.app/Contents/MacOS/WeChat"),
+            None
+        );
+    }
+
+    #[test]
+    fn formats_xpc_attribution_cleanly() {
+        let (name, cmd) = format_xpc_attribution(
+            "com.apple.WebKit.WebContent",
+            "/System/Library/Frameworks/WebKit.framework/WebContent",
+            "ObsidianQuickLook",
+            99579,
+        );
+        assert_eq!(name, "WebKit.WebContent [ObsidianQuickLook]");
+        assert_eq!(
+            cmd,
+            "[via ObsidianQuickLook (99579)] /System/Library/Frameworks/WebKit.framework/WebContent"
+        );
+
+        let (name2, cmd2) = format_xpc_attribution(
+            "MTLCompilerService",
+            "/System/Library/Frameworks/Metal.framework/MTLCompilerService",
+            "WeChat",
+            14351,
+        );
+        assert_eq!(name2, "MTLCompilerService [WeChat]");
+        assert!(cmd2.starts_with("[via WeChat (14351)] "));
     }
 }

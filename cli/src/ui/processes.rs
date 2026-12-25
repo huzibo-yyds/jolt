@@ -100,9 +100,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &ThemeColors)
         + COL_KILL
         + COL_SPACING;
     let flex_width = inner.width.saturating_sub(fixed_width);
-    let name_base = (flex_width / 6).max(COL_NAME_MIN);
+    let name_base = (flex_width / 4).clamp(COL_NAME_MIN, 34);
     let command_base = flex_width
-        .saturating_sub(flex_width / 6)
+        .saturating_sub(name_base)
         .max(COL_COMMAND_MIN);
 
     // Ensure the total flexible column width does not exceed the available flex_width.

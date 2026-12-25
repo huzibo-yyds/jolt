@@ -31,7 +31,7 @@
 > - **Apple M5+ Core Topology**: Reads `hw.perflevel*.name` (`Super`, `Performance`, `Efficiency`) to display accurate labels such as `4S+6E` instead of `4P+6E`.
 > - **Process CPU Time & Daemon Sync Fixes**: Converts `sysinfo::Process::accumulated_cpu_time()` from milliseconds to seconds (fixing 1000x inflated CPU times), syncs `power_mode` and `energy_wh` from daemon snapshots, and signals all processes in a merged group when killing.
 > - **Low-Overhead Runtime**: Eliminates 50ms/10ms busy-polling wakeups in daemon and TUI, replaces periodic `ioreg`/`pmset`/`PlistBuddy` subprocess spawns with native in-process IOKit/`plist` calls, trims `sysinfo` process queries to only required fields, and idles the daemon when recording is off with no subscribers.
-> - **Activity Monitor Memory Pressure & UI Polish**: Computes macOS used memory matching Activity Monitor and colors `Mem` green/yellow/red directly from `kern.memorystatus_vm_pressure_level` (with pressure %), scales CPU load warnings by core count, uses compact non-truncating durations, right-aligns numeric process columns, and streamlines the battery panel layout.
+> - **Activity Monitor Memory Pressure & UI Polish**: Computes macOS used memory matching Activity Monitor and colors `Mem` green/yellow/red directly from `kern.memorystatus_vm_pressure_level` (with pressure %), attributes macOS `.xpc` helper services (e.g. `WebKit.WebContent`, `MTLCompilerService`) to their responsible host app via `libquarantine`, scales CPU load warnings by core count, uses compact non-truncating durations, right-aligns numeric process columns, and streamlines the battery panel layout.
 
 ## Features
 

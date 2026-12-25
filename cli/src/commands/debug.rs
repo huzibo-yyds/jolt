@@ -3,7 +3,7 @@ use std::time::Duration;
 use color_eyre::eyre::Result;
 
 use crate::config::{self, config_path, UserConfig};
-use crate::data::{BatteryData, PowerData, SystemInfo};
+use crate::data::{BatteryData, PowerData, SystemInfo, SystemStatsData};
 
 pub fn run() -> Result<()> {
     println!("jolt debug information");
@@ -13,6 +13,22 @@ pub fn run() -> Result<()> {
     let sys_info = SystemInfo::new();
     println!("OS: {} {}", sys_info.os_name, sys_info.os_version);
     println!("Topology: {}", sys_info.cores_display());
+    if let Ok(mut sys_stats) = SystemStatsData::new() {
+        let _ = sys_stats.refresh();
+        let pressure_str = match (
+            sys_stats.memory_pressure_label(),
+            sys_stats.memory_pressure_percent(),
+        ) {
+            (Some(label), Some(pct)) => format!("{} ({}%)", label, pct),
+            (Some(label), None) => label.to_string(),
+            _ => "N/A".to_string(),
+        };
+        println!(
+            "Memory: {} (Pressure: {})",
+            sys_stats.memory_formatted(),
+            pressure_str
+        );
+    }
     if let Ok(output) = std::process::Command::new("system_profiler")
         .args(["SPHardwareDataType", "-json"])
         .output()

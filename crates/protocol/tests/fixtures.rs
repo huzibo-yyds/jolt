@@ -133,6 +133,8 @@ fn sample_system_stats_snapshot() -> SystemStatsSnapshot {
         memory_total_bytes: 17_179_869_184,
         uptime_secs: 86400,
         is_warmed_up: true,
+        memory_pressure_level: None,
+        memory_pressure_percent: None,
     }
 }
 

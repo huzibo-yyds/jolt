@@ -62,14 +62,14 @@ enum RefreshRequest {
 
 struct RefreshWorker {
     request_tx: std_mpsc::Sender<RefreshRequest>,
-    response_rx: std_mpsc::Receiver<DataSnapshot>,
+    response_rx: mpsc::UnboundedReceiver<DataSnapshot>,
     _handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RefreshWorker {
     fn new(user_config: &UserConfig) -> Result<Self> {
         let (request_tx, request_rx) = std_mpsc::channel::<RefreshRequest>();
-        let (response_tx, response_rx) = std_mpsc::channel::<DataSnapshot>();
+        let (response_tx, response_rx) = mpsc::unbounded_channel::<DataSnapshot>();
 
         let excluded: Vec<String> = user_config
             .effective_excluded_processes()
@@ -93,7 +93,7 @@ impl RefreshWorker {
 
     fn worker_loop(
         request_rx: std_mpsc::Receiver<RefreshRequest>,
-        response_tx: std_mpsc::Sender<DataSnapshot>,
+        response_tx: mpsc::UnboundedSender<DataSnapshot>,
         config: HistoryConfig,
         excluded: Vec<String>,
     ) {
@@ -275,8 +275,8 @@ impl RefreshWorker {
         let _ = self.request_tx.send(req);
     }
 
-    fn try_recv_snapshot(&self) -> Option<DataSnapshot> {
-        self.response_rx.try_recv().ok()
+    async fn recv_snapshot(&mut self) -> Option<DataSnapshot> {
+        self.response_rx.recv().await
     }
 
     fn shutdown(&self) {
@@ -429,13 +429,10 @@ impl DaemonState {
         self.worker.request_refresh(full);
     }
 
-    fn poll_snapshot(&mut self) -> Option<DataSnapshot> {
-        if let Some(snapshot) = self.worker.try_recv_snapshot() {
-            self.last_snapshot = Some(snapshot.clone());
-            Some(snapshot)
-        } else {
-            None
-        }
+    async fn recv_snapshot(&mut self) -> Option<DataSnapshot> {
+        let snapshot = self.worker.recv_snapshot().await?;
+        self.last_snapshot = Some(snapshot.clone());
+        Some(snapshot)
     }
 
     fn current_snapshot(&self) -> Option<&DataSnapshot> {
@@ -828,13 +825,11 @@ async fn run_daemon_async(socket: std::path::PathBuf) -> Result<()> {
     let mut aggregation_tick = tokio::time::interval(aggregation_interval);
     let mut prune_tick = tokio::time::interval(prune_interval);
     let mut broadcast_tick = tokio::time::interval(Duration::from_millis(broadcast_interval_ms));
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(50));
 
     sample_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     aggregation_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     broadcast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let (msg_tx, mut msg_rx) = mpsc::channel::<(ClientId, ClientMessage)>(256);
     let mut clients: HashMap<ClientId, ClientHandle> = HashMap::new();
@@ -847,13 +842,20 @@ async fn run_daemon_async(socket: std::path::PathBuf) -> Result<()> {
     loop {
         tokio::select! {
             _ = sample_tick.tick() => {
-                state.request_refresh(true);
+                let subscriber_count: usize = clients.values().filter(|c| c.is_subscriber).count();
+                if state.config.background_recording || subscriber_count > 0 {
+                    state.request_refresh(true);
+                }
             }
             _ = aggregation_tick.tick() => {
-                state.run_aggregation();
+                if state.config.background_recording {
+                    state.run_aggregation();
+                }
             }
             _ = prune_tick.tick() => {
-                state.run_prune();
+                if state.config.background_recording {
+                    state.run_prune();
+                }
             }
             _ = broadcast_tick.tick() => {
                 let subscriber_count: usize = clients.values().filter(|c| c.is_subscriber).count();
@@ -867,39 +869,37 @@ async fn run_daemon_async(socket: std::path::PathBuf) -> Result<()> {
                     pending_broadcast = true;
                 }
             }
-            _ = poll_tick.tick() => {
-                if let Some(snapshot) = state.poll_snapshot() {
-                    debug!(
-                        battery_percent = snapshot.battery.charge_percent,
-                        battery_state = %snapshot.battery.state_label,
-                        external_connected = snapshot.battery.external_connected,
-                        power_watts = snapshot.power.total_power_watts,
-                        process_count = snapshot.processes.len(),
-                        pending_broadcast,
-                        "Daemon polled new snapshot"
-                    );
-                    if pending_broadcast {
-                        pending_broadcast = false;
-                        let update = DaemonResponse::DataUpdate(snapshot);
+            Some(snapshot) = state.recv_snapshot() => {
+                debug!(
+                    battery_percent = snapshot.battery.charge_percent,
+                    battery_state = %snapshot.battery.state_label,
+                    external_connected = snapshot.battery.external_connected,
+                    power_watts = snapshot.power.total_power_watts,
+                    process_count = snapshot.processes.len(),
+                    pending_broadcast,
+                    "Daemon received new snapshot"
+                );
+                if pending_broadcast {
+                    pending_broadcast = false;
+                    let update = DaemonResponse::DataUpdate(snapshot);
 
-                        let mut sent_count = 0;
-                        let mut disconnected = Vec::new();
-                        for (id, client) in &clients {
-                            if client.is_subscriber {
-                                if client.response_tx.send(update.clone()).await.is_err() {
-                                    disconnected.push(*id);
-                                } else {
-                                    sent_count += 1;
-                                }
+                    let mut sent_count = 0;
+                    let mut disconnected = Vec::new();
+                    for (id, client) in &clients {
+                        if client.is_subscriber {
+                            if client.response_tx.send(update.clone()).await.is_err() {
+                                disconnected.push(*id);
+                            } else {
+                                sent_count += 1;
                             }
                         }
-                        if sent_count > 0 {
-                            debug!(sent_count, "Broadcast DataUpdate to subscribers");
-                        }
-                        for id in disconnected {
-                            clients.remove(&id);
-                            debug!(client_id = id, "Removed disconnected subscriber");
-                        }
+                    }
+                    if sent_count > 0 {
+                        debug!(sent_count, "Broadcast DataUpdate to subscribers");
+                    }
+                    for id in disconnected {
+                        clients.remove(&id);
+                        debug!(client_id = id, "Removed disconnected subscriber");
                     }
                 }
             }
@@ -989,6 +989,14 @@ async fn run_daemon_async(socket: std::path::PathBuf) -> Result<()> {
 
                         if let Some(client) = clients.get(&client_id) {
                             let _ = client.response_tx.send(response).await;
+                            if matches!(request, DaemonRequest::Subscribe) && client.is_subscriber {
+                                if let Some(snapshot) = state.current_snapshot().cloned() {
+                                    let _ = client
+                                        .response_tx
+                                        .send(DaemonResponse::DataUpdate(snapshot))
+                                        .await;
+                                }
+                            }
                         }
 
                         if shutdown_requested {

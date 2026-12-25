@@ -47,7 +47,11 @@ impl App {
         };
 
         let mut client = client;
-        if client.subscribe().is_ok() && client.set_nonblocking(true).is_ok() {
+        if client.subscribe().is_ok()
+            && client
+                .set_streaming_timeout(Duration::from_secs(1))
+                .is_ok()
+        {
             info!("Subscribed to daemon for real-time data");
 
             let (tx, rx) = std::sync::mpsc::channel();
@@ -57,7 +61,7 @@ impl App {
                 debug!("Background daemon reader thread started");
                 let mut client = client;
                 loop {
-                    match client.read_update() {
+                    match client.read_update_blocking() {
                         Ok(Some(snapshot)) => {
                             if tx.send(snapshot).is_err() {
                                 debug!("Channel closed, reader thread exiting");
@@ -65,7 +69,7 @@ impl App {
                             }
                         }
                         Ok(None) => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            // Read timeout elapsed; check if receiver dropped on next send or keep waiting
                         }
                         Err(e) => {
                             debug!(error = %e, "Background reader connection lost");

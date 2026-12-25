@@ -31,8 +31,8 @@ struct LayoutSizes {
 
 impl LayoutSizes {
     fn calculate(content_height: u16, show_graph: bool) -> Self {
-        const BATTERY_MIN: u16 = 10;
-        const BATTERY_PREFERRED: u16 = 12;
+        const BATTERY_MIN: u16 = 7;
+        const BATTERY_PREFERRED: u16 = 8;
         const SYSTEM_MIN: u16 = 3;
         const GRAPH_MIN: u16 = 8;
         const GRAPH_PREFERRED: u16 = 10;

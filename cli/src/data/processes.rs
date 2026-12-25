@@ -2,7 +2,7 @@ use color_eyre::eyre::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use sysinfo::{ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 use crate::config::cache_dir;
 use crate::daemon::{KillSignal, ProcessSnapshot, ProcessState as ProtocolProcessState};
@@ -113,8 +113,7 @@ impl ProcessData {
     }
 
     pub fn with_exclusions(excluded: Vec<String>) -> Result<Self> {
-        let mut system = System::new_all();
-        system.refresh_all();
+        let system = System::new();
 
         let display_name_cache = load_display_name_cache();
 
@@ -149,10 +148,18 @@ impl ProcessData {
     }
 
     pub fn refresh(&mut self) -> Result<()> {
-        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        let refresh_kind = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_memory()
+            .with_disk_usage()
+            .with_exe(UpdateKind::OnlyIfNotSet)
+            .with_cmd(UpdateKind::OnlyIfNotSet);
+        self.system
+            .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
         let mut process_map: HashMap<u32, ProcessInfo> = HashMap::new();
         let mut children_map: HashMap<u32, Vec<ProcessInfo>> = HashMap::new();
+        let mut cache_dirty = false;
 
         for (pid, process) in self.system.processes() {
             let pid_u32 = pid.as_u32();
@@ -184,7 +191,7 @@ impl ProcessData {
             };
 
             if cache_updated {
-                save_display_name_cache(&self.display_name_cache);
+                cache_dirty = true;
             }
 
             let is_killable = is_process_killable(pid_u32, &binary_name);
@@ -195,12 +202,19 @@ impl ProcessData {
             // `sysinfo::Process::accumulated_cpu_time()` returns milliseconds.
             let total_cpu_time_secs = process.accumulated_cpu_time() / 1000;
 
-            let command_args = process
+            let raw_args = process
                 .cmd()
                 .iter()
                 .map(|s| s.to_string_lossy().to_string())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let command_args = if !raw_args.is_empty() {
+                raw_args
+            } else if let Some(ref path) = exe_path {
+                path.to_string_lossy().to_string()
+            } else {
+                binary_name.clone()
+            };
 
             let info = ProcessInfo {
                 pid: pid_u32,
@@ -225,6 +239,10 @@ impl ProcessData {
             if let Some(parent) = parent_pid {
                 children_map.entry(parent).or_default().push(info);
             }
+        }
+
+        if cache_dirty {
+            save_display_name_cache(&self.display_name_cache);
         }
 
         let mut top_processes: Vec<ProcessInfo> = Vec::new();
@@ -346,8 +364,6 @@ fn is_process_killable(pid: u32, name: &str) -> bool {
 }
 
 fn get_app_display_name(exe_path: &Path) -> Option<String> {
-    use std::process::Command;
-
     let path_str = exe_path.to_string_lossy();
     let binary_name = exe_path.file_name()?.to_string_lossy().to_string();
 
@@ -355,28 +371,18 @@ fn get_app_display_name(exe_path: &Path) -> Option<String> {
     let app_bundle_path = &path_str[..app_idx + 4];
 
     let info_plist_path = format!("{}/Contents/Info.plist", app_bundle_path);
+    let plist_value = plist::Value::from_file(&info_plist_path).ok()?;
+    let dict = plist_value.as_dictionary()?;
 
-    if !Path::new(&info_plist_path).exists() {
-        return None;
-    }
-
-    let mut app_name: Option<String> = None;
-    for key in ["CFBundleDisplayName", "CFBundleName"] {
-        if let Ok(output) = Command::new("/usr/libexec/PlistBuddy")
-            .args(["-c", &format!("Print :{}", key), &info_plist_path])
-            .output()
-        {
-            if output.status.success() {
-                let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !name.is_empty() {
-                    app_name = Some(name);
-                    break;
-                }
-            }
-        }
-    }
-
-    let base_name = app_name?;
+    let base_name = ["CFBundleDisplayName", "CFBundleName"]
+        .into_iter()
+        .find_map(|key| {
+            dict.get(key)
+                .and_then(|v| v.as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })?;
 
     let suffix = get_process_suffix(&binary_name, &path_str);
     if let Some(s) = suffix {

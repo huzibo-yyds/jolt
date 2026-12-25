@@ -130,6 +130,12 @@ pub struct SystemStatsSnapshot {
     pub memory_total_bytes: u64,
     pub uptime_secs: u64,
     pub is_warmed_up: bool,
+    /// Kernel memory pressure level (0 = Normal/green, 1 = Warning/yellow, 2 = Critical/red).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure_level: Option<u8>,
+    /// Memory pressure percentage (0-100, matching macOS Activity Monitor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure_percent: Option<u8>,
 }
 
 impl SystemSnapshot {

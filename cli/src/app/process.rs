@@ -150,6 +150,11 @@ impl App {
                 existing.disk_write_bytes += process.disk_write_bytes;
                 existing.total_cpu_time_secs += process.total_cpu_time_secs;
                 existing.run_time_secs = existing.run_time_secs.max(process.run_time_secs);
+                if (!existing.command_args.contains('/') && process.command_args.contains('/'))
+                    || existing.command_args.is_empty()
+                {
+                    existing.command_args = process.command_args.clone();
+                }
                 if let Some(ref mut children) = existing.children {
                     children.push(process);
                     existing.name = format!("{} ({})", base_name, children.len());

@@ -214,7 +214,7 @@ fn render_battery_info_card(
         left_spans.push(Span::styled(power, theme.accent_style()));
     }
 
-    let left = Paragraph::new(Line::from(left_spans)).alignment(Alignment::Right);
+    let left = Paragraph::new(Line::from(left_spans)).alignment(Alignment::Left);
     frame.render_widget(left, v_center(left_inner));
 
     let health_color = color_for_percent(app.battery.health_percent(), 79.0, 49.0, theme);

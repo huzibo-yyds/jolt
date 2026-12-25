@@ -147,43 +147,6 @@ impl DaemonClient {
         }
     }
 
-    fn read_line_nonblocking(&mut self) -> Result<Option<String>> {
-        let mut temp_buf = [0u8; 8192];
-        loop {
-            if let Some(pos) = self.read_buffer.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = self.read_buffer.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line_bytes).to_string();
-                tracing::trace!(
-                    line_len = line.len(),
-                    buffer_remaining = self.read_buffer.len(),
-                    "read_line_nonblocking: found complete line"
-                );
-                return Ok(Some(line));
-            }
-            match self.stream.read(&mut temp_buf) {
-                Ok(0) => {
-                    tracing::debug!("read_line_nonblocking: connection closed (read 0 bytes)");
-                    return Err(ClientError::Protocol("Connection closed".into()));
-                }
-                Ok(n) => {
-                    tracing::trace!(bytes_read = n, "read_line_nonblocking: read data");
-                    self.read_buffer.extend_from_slice(&temp_buf[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    tracing::trace!(
-                        buffer_len = self.read_buffer.len(),
-                        "read_line_nonblocking: would block"
-                    );
-                    return Ok(None);
-                }
-                Err(e) => {
-                    tracing::debug!(error = %e, "read_line_nonblocking: read error");
-                    return Err(ClientError::Connection(e));
-                }
-            }
-        }
-    }
-
     fn send_request(&mut self, request: DaemonRequest) -> Result<DaemonResponse> {
         let json = request
             .to_json()
@@ -320,65 +283,41 @@ impl DaemonClient {
         }
     }
 
-    pub fn read_update(&mut self) -> Result<Option<DataSnapshot>> {
-        let mut latest_snapshot: Option<DataSnapshot> = None;
-        let mut messages_read = 0;
-
+    /// Blocking read for the next `DataUpdate` snapshot, returning `Ok(None)` on read timeout
+    /// so the background thread can periodically check for shutdown without busy-polling.
+    pub fn read_update_blocking(&mut self) -> Result<Option<DataSnapshot>> {
+        let mut temp_buf = [0u8; 8192];
         loop {
-            match self.read_line_nonblocking()? {
-                None => break,
-                Some(line) => {
-                    messages_read += 1;
-                    let response = match DaemonResponse::from_json(&line) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let start: String = line.chars().take(50).collect();
-                            let end: String = line
-                                .chars()
-                                .rev()
-                                .take(50)
-                                .collect::<String>()
-                                .chars()
-                                .rev()
-                                .collect();
-                            tracing::error!(
-                                error = %e,
-                                line_len = line.len(),
-                                start = %start,
-                                end = %end,
-                                "JSON parse failed"
-                            );
-                            return Err(ClientError::Protocol(e.to_string()));
-                        }
-                    };
-                    match response {
-                        DaemonResponse::DataUpdate(snapshot) => {
-                            latest_snapshot = Some(snapshot);
-                        }
-                        DaemonResponse::Error(e) => return Err(ClientError::Daemon(e)),
-                        _ => {}
-                    }
+            if let Some(pos) = self.read_buffer.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.read_buffer.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                let response = DaemonResponse::from_json(&line)
+                    .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                match response {
+                    DaemonResponse::DataUpdate(snapshot) => return Ok(Some(snapshot)),
+                    DaemonResponse::Error(e) => return Err(ClientError::Daemon(e)),
+                    _ => continue,
                 }
             }
+            match self.stream.read(&mut temp_buf) {
+                Ok(0) => return Err(ClientError::Protocol("Connection closed".into())),
+                Ok(n) => self.read_buffer.extend_from_slice(&temp_buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(ClientError::Connection(e)),
+            }
         }
-
-        if messages_read > 0 {
-            tracing::debug!(
-                messages_read,
-                has_snapshot = latest_snapshot.is_some(),
-                "read_update: drained buffer"
-            );
-        }
-
-        Ok(latest_snapshot)
     }
 
-    pub fn set_nonblocking(&mut self, nonblocking: bool) -> Result<()> {
-        self.stream.set_nonblocking(nonblocking)?;
-        if nonblocking {
-            self.stream.set_read_timeout(None)?;
-            self.stream.set_write_timeout(None)?;
-        }
+    pub fn set_streaming_timeout(&mut self, timeout: Duration) -> Result<()> {
+        self.stream.set_nonblocking(false)?;
+        self.stream.set_read_timeout(Some(timeout))?;
         Ok(())
     }
 }

@@ -113,11 +113,7 @@ fn run_tui_loop(
             needs_redraw = false;
         }
 
-        let poll_timeout = if app.using_daemon_data {
-            Duration::from_millis(10)
-        } else {
-            tick_rate.saturating_sub(elapsed)
-        };
+        let poll_timeout = tick_rate.saturating_sub(last_tick.elapsed());
 
         if event::poll(poll_timeout)? {
             match event::read()? {

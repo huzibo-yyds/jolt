@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use bytesize::ByteSize;
 use ratatui::{layout::Rect, style::Color};
 
@@ -48,9 +46,39 @@ pub fn color_for_value(value: f32, low: f32, high: f32, theme: &ThemeColors) -> 
     }
 }
 
-/// Format seconds as human-readable duration (e.g., "2h 37m", "5days 3h").
+/// Format seconds as a compact, fixed-width-friendly duration (e.g., "1d 5h", "25m 12s", "45s").
 pub fn format_duration(secs: u64) -> String {
-    humantime::format_duration(Duration::from_secs(secs)).to_string()
+    if secs < 60 {
+        return format!("{}s", secs);
+    }
+
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if mins < 60 {
+        return if rem_secs > 0 {
+            format!("{}m {}s", mins, rem_secs)
+        } else {
+            format!("{}m", mins)
+        };
+    }
+
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins > 0 {
+            format!("{}h {}m", hours, rem_mins)
+        } else {
+            format!("{}h", hours)
+        };
+    }
+
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours > 0 {
+        format!("{}d {}h", days, rem_hours)
+    } else {
+        format!("{}d", days)
+    }
 }
 
 pub fn format_data_size(bytes: u64, unit: DataSizeUnit) -> String {
@@ -294,6 +322,18 @@ mod tests {
         // Accented characters
         assert_eq!(truncate_str("café", 4), "café"); // Fits exactly
         assert_eq!(truncate_str("naïve", 4), "n..."); // Truncates with ellipsis
+    }
+
+    #[test]
+    fn test_format_duration_compact() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(60), "1m");
+        assert_eq!(format_duration(1512), "25m 12s");
+        assert_eq!(format_duration(3600), "1h");
+        assert_eq!(format_duration(19_917), "5h 31m");
+        assert_eq!(format_duration(86_400), "1d");
+        assert_eq!(format_duration(105_720), "1d 5h");
     }
 
     #[test]

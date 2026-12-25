@@ -143,6 +143,8 @@ impl From<&data::SystemStatsData> for SystemStatsSnapshot {
             memory_total_bytes: s.memory_total_bytes(),
             uptime_secs: s.uptime_secs(),
             is_warmed_up: s.is_warmed_up(),
+            memory_pressure_level: s.memory_pressure_level(),
+            memory_pressure_percent: s.memory_pressure_percent(),
         }
     }
 }

@@ -15,11 +15,14 @@ use core_foundation_sys::array::{
     CFArrayGetValueAtIndex, CFArrayRef, CFMutableArrayRef,
 };
 use core_foundation_sys::base::{
-    kCFAllocatorDefault, kCFAllocatorNull, CFAllocatorRef, CFRelease, CFTypeRef,
+    kCFAllocatorDefault, kCFAllocatorNull, CFAllocatorRef, CFGetTypeID, CFRelease, CFTypeRef,
 };
 use core_foundation_sys::dictionary::{
-    CFDictionaryCreateMutableCopy, CFDictionaryGetCount, CFDictionaryGetValue, CFDictionaryRef,
-    CFDictionarySetValue, CFMutableDictionaryRef,
+    CFDictionaryCreateMutableCopy, CFDictionaryGetCount, CFDictionaryGetTypeID,
+    CFDictionaryGetValue, CFDictionaryRef, CFDictionarySetValue, CFMutableDictionaryRef,
+};
+use core_foundation_sys::number::{
+    kCFNumberSInt64Type, CFNumberGetTypeID, CFNumberGetValue, CFNumberRef,
 };
 use core_foundation_sys::string::{
     kCFStringEncodingUTF8, CFStringCreateWithBytesNoCopy, CFStringGetCString, CFStringRef,
@@ -97,6 +100,9 @@ extern "C" {
         allocator: CFAllocatorRef,
         options: u32,
     ) -> i32;
+    fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+    fn IOPSGetProvidingPowerSourceType(snapshot: CFTypeRef) -> CFStringRef;
+    fn IOPMCopyActivePMPreferences() -> CFDictionaryRef;
 }
 
 fn sysctl_str(name: &str) -> Option<String> {
@@ -1014,6 +1020,11 @@ impl MacOSPower {
     }
 
     fn refresh_power_mode(&mut self) {
+        if let Some(mode) = read_power_mode_native() {
+            self.info.power_mode = mode;
+            return;
+        }
+
         if let Ok(output) = Command::new("pmset").args(["-g"]).output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -1035,6 +1046,66 @@ impl MacOSPower {
                 self.info.power_mode = PowerMode::Automatic;
             }
         }
+    }
+}
+
+/// Read macOS power mode directly via IOKit without spawning `pmset`.
+fn read_power_mode_native() -> Option<PowerMode> {
+    unsafe {
+        let blob = IOPSCopyPowerSourcesInfo();
+        if blob.is_null() {
+            return None;
+        }
+        let source_type = IOPSGetProvidingPowerSourceType(blob);
+        if source_type.is_null() {
+            CFRelease(blob);
+            return None;
+        }
+
+        let prefs = IOPMCopyActivePMPreferences();
+        if prefs.is_null() {
+            CFRelease(blob);
+            return None;
+        }
+
+        let active_val = CFDictionaryGetValue(prefs, source_type as _);
+        let result = if !active_val.is_null() && CFGetTypeID(active_val) == CFDictionaryGetTypeID()
+        {
+            let active = active_val as CFDictionaryRef;
+            let low = cfdict_get_i64(active, "LowPowerMode").unwrap_or(0);
+            let high = cfdict_get_i64(active, "HighPowerMode").unwrap_or(0);
+            let power_mode = cfdict_get_i64(active, "PowerMode").unwrap_or(0);
+
+            if low == 1 || power_mode == 1 {
+                Some(PowerMode::LowPower)
+            } else if high == 1 || power_mode == 2 {
+                Some(PowerMode::HighPerformance)
+            } else {
+                Some(PowerMode::Automatic)
+            }
+        } else {
+            None
+        };
+
+        CFRelease(prefs as _);
+        CFRelease(blob);
+        result
+    }
+}
+
+fn cfdict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
+    let val = cfdict_get_val(dict, key)?;
+    unsafe {
+        if CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        let ok = CFNumberGetValue(
+            val as CFNumberRef,
+            kCFNumberSInt64Type,
+            &mut out as *mut i64 as *mut c_void,
+        );
+        ok.then_some(out)
     }
 }
 

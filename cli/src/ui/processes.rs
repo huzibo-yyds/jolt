@@ -1,8 +1,8 @@
 use ratatui::{
-    layout::{Constraint, Rect},
+    layout::{Alignment, Constraint, Rect},
     style::{Color, Modifier, Style},
-    text::Span,
-    widgets::{Block, Borders, Row, Table},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Row, Table},
     Frame,
 };
 
@@ -126,37 +126,50 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &ThemeColors)
         }
     };
     let sort_indicator = if app.sort_ascending { "▲" } else { "▼" };
-    let header_cells: [String; 12] = [
-        "".to_string(),
-        format_header("PID", SortColumn::Pid, app.sort_column, sort_indicator),
-        "S".to_string(),
-        format_header(
-            "Impact",
-            SortColumn::Energy,
-            app.sort_column,
-            sort_indicator,
+    let header_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let header_cells: [(String, Alignment); 12] = [
+        ("".to_string(), Alignment::Left),
+        (
+            format_header("PID", SortColumn::Pid, app.sort_column, sort_indicator),
+            Alignment::Right,
         ),
-        format_header("Name", SortColumn::Name, app.sort_column, sort_indicator),
-        "Command".to_string(),
-        format_header("CPU%", SortColumn::Cpu, app.sort_column, sort_indicator),
-        format_header(
-            "Memory",
-            SortColumn::Memory,
-            app.sort_column,
-            sort_indicator,
+        ("S".to_string(), Alignment::Center),
+        (
+            format_header(
+                "Impact",
+                SortColumn::Energy,
+                app.sort_column,
+                sort_indicator,
+            ),
+            Alignment::Right,
         ),
-        "Disk".to_string(),
-        "Runtime".to_string(),
-        "CPU".to_string(),
-        "Kill".to_string(),
+        (
+            format_header("Name", SortColumn::Name, app.sort_column, sort_indicator),
+            Alignment::Left,
+        ),
+        ("Command".to_string(), Alignment::Left),
+        (
+            format_header("CPU%", SortColumn::Cpu, app.sort_column, sort_indicator),
+            Alignment::Right,
+        ),
+        (
+            format_header(
+                "Memory",
+                SortColumn::Memory,
+                app.sort_column,
+                sort_indicator,
+            ),
+            Alignment::Right,
+        ),
+        ("Disk".to_string(), Alignment::Right),
+        ("Runtime".to_string(), Alignment::Right),
+        ("CPU".to_string(), Alignment::Right),
+        ("Kill".to_string(), Alignment::Center),
     ];
-    let header = Row::new(header_cells.iter().map(|h| {
-        Span::styled(
-            h.as_str(),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
+    let header = Row::new(header_cells.iter().map(|(h, align)| {
+        Cell::from(Line::from(Span::styled(h.as_str(), header_style)).alignment(*align))
     }))
     .height(1);
 
@@ -232,18 +245,39 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &ThemeColors)
             let cpu_time = format_duration(process.total_cpu_time_secs);
 
             let cells = vec![
-                Span::styled(format!("{}{}", indent, expand_icon), style),
-                Span::styled(process.pid.to_string(), style),
-                Span::styled(status_char, status_style),
-                Span::styled(format!("{:.1}", process.energy_impact), style),
-                Span::styled(truncate_str(display_name, name_width), style),
-                Span::styled(truncate_str(&process.command_args, command_width), style),
-                Span::styled(format!("{:.1}", process.cpu_usage), style),
-                Span::styled(format_memory(process.memory_mb), style),
-                Span::styled(disk_io, style),
-                Span::styled(runtime, style),
-                Span::styled(cpu_time, style),
-                Span::styled(killable_indicator, killable_style),
+                Cell::from(Span::styled(format!("{}{}", indent, expand_icon), style)),
+                Cell::from(
+                    Line::from(Span::styled(process.pid.to_string(), style))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(status_char, status_style))
+                        .alignment(Alignment::Center),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(format!("{:.1}", process.energy_impact), style))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(Span::styled(truncate_str(display_name, name_width), style)),
+                Cell::from(Span::styled(
+                    truncate_str(&process.command_args, command_width),
+                    style,
+                )),
+                Cell::from(
+                    Line::from(Span::styled(format!("{:.1}", process.cpu_usage), style))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(
+                    Line::from(Span::styled(format_memory(process.memory_mb), style))
+                        .alignment(Alignment::Right),
+                ),
+                Cell::from(Line::from(Span::styled(disk_io, style)).alignment(Alignment::Right)),
+                Cell::from(Line::from(Span::styled(runtime, style)).alignment(Alignment::Right)),
+                Cell::from(Line::from(Span::styled(cpu_time, style)).alignment(Alignment::Right)),
+                Cell::from(
+                    Line::from(Span::styled(killable_indicator, killable_style))
+                        .alignment(Alignment::Center),
+                ),
             ];
 
             Row::new(cells).height(1).style(style)

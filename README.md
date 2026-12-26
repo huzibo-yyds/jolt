@@ -8,6 +8,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/huzibo-yyds/jolt/ci.yml?style=flat-square&label=ci)](https://github.com/huzibo-yyds/jolt/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
+**English** | [简体中文](README.zh-CN.md)
+
 [Features](#features) • [Installation](#installation) • [Usage](#usage) • [Contributing](#contributing)
 
 </div>
